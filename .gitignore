@@ -44,6 +44,8 @@ GEMINI.md
 
 # demo PKI with private keys, generated locally
 test-httpserver/demo-pki.bin
+# its temporary file, left behind only if the process is killed while writing
+test-httpserver/.demo-pki.bin.*.tmp
 
 # Build artifacts and release binaries never belong in git.
 *.apk

@@ -20,8 +20,10 @@ semantic versioning.
   peers wait in the kernel's accept queue until a place is free. Before, every connection
   got its own task without limit and could stay open without end, so peers could hold
   server resources without bound.
-- `test-httpserver`: `demo-pki.bin` is written with mode 0600 on unix, also when the file
-  already exists, because it holds the leaf and cosigner private keys.
+- `test-httpserver`: `demo-pki.bin` is written with mode 0600 on unix, because it holds the
+  leaf and cosigner private keys. An existing file is replaced by a new file created with
+  that mode and renamed over it, not rewritten in place, so a handle opened on the old file
+  while it had a wider mode does not read the new keys.
 - `test-httpserver`: the server issues a new demo PKI only when `demo-pki.bin` does not
   exist. Any other load failure ends the server with an error that names the file, and the
   file is left untouched. Before, any failure (for example a damaged or unreadable file)

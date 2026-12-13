@@ -63,23 +63,42 @@ pub fn save(pki: &DemoPki, path: &str) -> std::io::Result<()> {
     write_private_file(path, &out)
 }
 
-/// Write `bytes` to `path` readable and writable by the owner only (mode 0600). An existing
-/// file is emptied and gets mode 0600 before the bytes are written.
+/// Write `bytes` to a new file with mode 0600 in the directory of `path`, created exclusively,
+/// and rename it over `path`. An existing file is replaced, never written to, so a handle
+/// opened on it earlier does not see the new bytes. If a step fails, the new file is removed
+/// and `path` is left as it was.
 #[cfg(unix)]
 fn write_private_file(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let target = std::path::Path::new(path);
+    let file_name = target.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{path} does not name a file"),
+        )
+    })?;
+    let mut new_name = std::ffi::OsString::from(".");
+    new_name.push(file_name);
+    new_name.push(format!(".{}.tmp", std::process::id()));
+    let new_path = target.with_file_name(new_name);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.write_all(bytes)
+        .open(&new_path)?;
+    let result = file
+        .set_permissions(std::fs::Permissions::from_mode(0o600))
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| std::fs::rename(&new_path, target));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&new_path);
+    }
+    result
 }
 
-/// Write `bytes` to `path`; outside unix the file keeps the platform's default permissions.
+/// Write `bytes` to `path`. Outside unix a new file gets the platform's default permissions
+/// and an existing file keeps the permissions it has.
 #[cfg(not(unix))]
 fn write_private_file(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, bytes)
@@ -266,7 +285,8 @@ pub fn write_public(pki: &DemoPki, dir: &str) -> std::io::Result<()> {
 }
 
 /// A demo PKI whose private keys and certificate are placeholder bytes, so a test that
-/// writes the PKI file puts no key material on disk.
+/// writes the PKI file writes no private key and no certificate. The file still holds the
+/// freshly generated cosigner public key and the log and cosigner IDs.
 #[cfg(test)]
 pub(crate) fn placeholder_pki() -> DemoPki {
     let mut pki = issue();
@@ -276,7 +296,9 @@ pub(crate) fn placeholder_pki() -> DemoPki {
     pki
 }
 
-/// A fresh directory under the system temporary directory for one test's files.
+/// The directory `test-httpserver-<process id>-<name>` under the system temporary directory
+/// for one test's files, created when missing. A directory left there by an earlier run with
+/// the same process id is reused as it is.
 #[cfg(test)]
 pub(crate) fn scratch_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("test-httpserver-{}-{name}", std::process::id()));
@@ -291,8 +313,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn save_writes_mode_0600_also_over_an_existing_file() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let mode = |path: &str| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let inode = |path: &str| std::fs::metadata(path).unwrap().ino();
         let dir = scratch_dir("save-mode");
         let path_buf = dir.join(PKI_FILE);
         let path = path_buf.to_str().expect("scratch path is UTF-8");
@@ -305,8 +328,14 @@ mod tests {
         // An existing, longer file with another mode.
         std::fs::write(path, vec![0xaa; written.len() + 100]).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let inode_before = inode(path);
         save(&pki, path).unwrap();
         assert_eq!(mode(path), 0o600);
+        assert_ne!(
+            inode(path),
+            inode_before,
+            "the existing file must be replaced"
+        );
         assert_eq!(std::fs::read(path).unwrap(), written);
 
         std::fs::remove_file(path).unwrap();

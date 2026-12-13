@@ -81,7 +81,8 @@ fn load_or_issue_pki(
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let pki = issue();
-            mtc::save(&pki, path)?;
+            mtc::save(&pki, path)
+                .map_err(|e| format!("cannot write the demo PKI to {path}: {e}"))?;
             println!("issued a fresh demo PKI into {path}");
             Ok(pki)
         }
