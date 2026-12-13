@@ -8,6 +8,34 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
 
 ## [Unreleased]
 
+### Changed
+
+- Once a server's MTC has verified against the trust anchors, the verifier also checks that
+  the subject CN equals the server name (SNI) without regard to ASCII case, and that the
+  current time lies between notBefore and notAfter, both inclusive; a certificate that fails
+  either check is rejected with an error naming the check and the values. Before, any
+  certificate from the same log and cosigners was accepted for any host, also an expired
+  one, when the peer held its key.
+- `timeout_secs` is now a time limit for each request as a whole (the certificate probe,
+  each bootstrap fetch and the main fetch), from the start of the TCP connect until the
+  response has been read, instead of a limit on each socket operation, so a server that
+  sends a byte just before each timeout can no longer hold the worker thread without end. A
+  request that runs out of time fails with an error that gives the limit; DNS resolution
+  has no limit. The main fetch also reads at most 2 MiB of response and fails beyond that,
+  instead of reading without a cap until allocation fails.
+
+### Fixed
+
+- `decode_hex` accepts only ASCII hex digits and rejects other text as invalid hex: text
+  that is not ASCII, such as `log_id = aé1` in a fetched `anchors.txt` or in an override
+  field, made it panic, which the app showed as an internal panic.
+- A fetch result that is not `ok` reports `mtcVerified: false`: a certificate that verified,
+  followed by a failed handshake signature or an empty read, gave a failed result titled as
+  a verified MTC.
+- Trust anchors bootstrapped from the server (`bootstrappedAnchors`) are returned only with
+  a successful fetch result, so a fetch that fails does not hand back anchors for the app to
+  store for that origin.
+
 ## [0.2.1] — 2026-12-13
 
 ### Changed

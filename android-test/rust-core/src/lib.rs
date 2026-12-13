@@ -58,6 +58,10 @@ const EMBEDDED_SAMPLE_MTC_DER: &[u8] = include_bytes!("../../test-pki/mtc.der");
 
 const MAX_BODY_PREVIEW_BYTES: usize = 256 * 1024;
 
+/// Maximum size of the raw HTTP response of the main fetch (status line, headers and body);
+/// a response that exceeds it is an error.
+const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // Minimal zero-dependency JNI bindings (standard JNI Specification table slots)
 // ---------------------------------------------------------------------------
@@ -365,6 +369,7 @@ fn probe_server_certificate(
         .with_no_client_auth();
 
     let mut tcp = connect_tcp(host, port, timeout)?;
+    let deadline = tcp.deadline;
     let mut conn = ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("TLS client init failed: {e}"))?;
 
@@ -375,7 +380,7 @@ fn probe_server_certificate(
 
     match handshake_res {
         Ok(_) => Err("Server did not present a certificate during TLS handshake".into()),
-        Err(e) => Err(format!("TLS certificate probe failed: {e}")),
+        Err(e) => Err(deadline.io_error("TLS certificate probe failed", e)),
     }
 }
 
@@ -510,6 +515,7 @@ fn fetch_bootstrap_file(
         .with_no_client_auth();
 
     let tcp = connect_tcp(host, port, timeout)?;
+    let deadline = tcp.deadline;
     let conn = ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("TLS client init failed: {e}"))?;
     let mut tls = StreamOwned::new(conn, tcp);
@@ -520,7 +526,7 @@ fn fetch_bootstrap_file(
     );
     tls.write_all(http_req.as_bytes())
         .and_then(|_| tls.flush())
-        .map_err(|e| format!("HTTPS bootstrap request for {path} failed: {e}"))?;
+        .map_err(|e| deadline.io_error(&format!("HTTPS bootstrap request for {path} failed"), e))?;
 
     let mut raw_resp = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -534,6 +540,10 @@ fn fetch_bootstrap_file(
                     ));
                 }
                 raw_resp.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if is_timeout(&e) => return Err(deadline.exceeded()),
+            Err(e) if is_socket_timeout_setup_failure(&e) => {
+                return Err(format!("HTTPS bootstrap read for {path} failed: {e}"));
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw_resp.is_empty() => {
                 break;
@@ -690,6 +700,8 @@ struct CertReport {
 
 struct MtcServerCertVerifier {
     anchors: Option<TrustAnchors>,
+    /// The server name (SNI) the subject CN of a verified MTC must equal.
+    expect_name: String,
     inspect_only: bool,
     algs: WebPkiSupportedAlgorithms,
     report: Arc<Mutex<CertReport>>,
@@ -711,7 +723,7 @@ impl ServerCertVerifier for MtcServerCertVerifier {
         intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
         let mut rep = self.report.lock().unwrap();
         rep.raw_cert_der = Some(end_entity.as_ref().to_vec());
@@ -731,6 +743,12 @@ impl ServerCertVerifier for MtcServerCertVerifier {
             match verify_standalone_mtc(end_entity.as_ref(), anchors) {
                 Ok(verified) => {
                     rep.inspected = Some(verified.inspected.clone());
+                    // The relying party's own checks: name binding, then the validity window.
+                    let parsed = &verified.inspected.parsed;
+                    check_server_name(&parsed.subject_der, &self.expect_name)
+                        .map_err(TlsError::General)?;
+                    check_validity_window(&parsed.validity_der, now.as_secs())
+                        .map_err(TlsError::General)?;
                     rep.verified = Some(verified);
                     Ok(ServerCertVerified::assertion())
                 }
@@ -832,6 +850,125 @@ fn extract_spki_from_x509(cert_der: &[u8]) -> Result<Vec<u8>, MtcError> {
     Ok(der::tlv(der::TAG_SEQUENCE, spki.content))
 }
 
+/// Name binding of a verified MTC: the subject CN equals `want`, without regard to ASCII case.
+fn check_server_name(subject_der: &[u8], want: &str) -> Result<(), String> {
+    let cn = extract_cn(subject_der);
+    let ok = cn
+        .as_deref()
+        .map(|c| c.eq_ignore_ascii_case(want))
+        .unwrap_or(false);
+    if !ok {
+        return Err(format!(
+            "hostname mismatch: certificate CN is {:?}, expected '{want}'",
+            cn
+        ));
+    }
+    Ok(())
+}
+
+/// Validity window of a verified MTC: `now_secs` lies between notBefore and notAfter, both
+/// inclusive.
+fn check_validity_window(validity_der: &[u8], now_secs: u64) -> Result<(), String> {
+    match parse_validity(validity_der) {
+        Some((nb, na)) => {
+            if nb <= now_secs && now_secs <= na {
+                Ok(())
+            } else {
+                Err(format!(
+                    "certificate outside its validity window (unix {now_secs} not in [{nb}, {na}])"
+                ))
+            }
+        }
+        None => Err("cannot parse the validity field".to_string()),
+    }
+}
+
+/// One DER TLV as `(tag, content, rest)`, read with [`der::read_tlv`].
+fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (tlv, rest) = der::read_tlv(input).ok()?;
+    Some((tlv.tag, tlv.content, rest))
+}
+
+/// The first commonName (2.5.4.3) attribute value of a DER `Name`.
+fn extract_cn(name_der: &[u8]) -> Option<String> {
+    let (tag, content, _) = read_tlv(name_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut rest = content;
+    while let Some((tag, set, r)) = read_tlv(rest) {
+        if tag != 0x31 {
+            break;
+        }
+        rest = r;
+        let mut s = set;
+        while let Some((tag, atv, r)) = read_tlv(s) {
+            if tag != 0x30 {
+                break;
+            }
+            s = r;
+            if let Some((otag, oid, r2)) = read_tlv(atv)
+                && otag == 0x06
+                && oid == [0x55, 0x04, 0x03]
+                && let Some((vtag, val, _)) = read_tlv(r2)
+                && matches!(vtag, 0x0c | 0x13 | 0x14 | 0x16)
+            {
+                return String::from_utf8(val.to_vec()).ok();
+            }
+        }
+    }
+    None
+}
+
+/// notBefore/notAfter of a DER `Validity` as unix seconds.
+fn parse_validity(validity_der: &[u8]) -> Option<(u64, u64)> {
+    let (tag, content, _) = read_tlv(validity_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (t1, c1, r) = read_tlv(content)?;
+    let (t2, c2, _) = read_tlv(r)?;
+    Some((time_to_unix(t1, c1)?, time_to_unix(t2, c2)?))
+}
+
+/// UTCTime (`YYMMDDHHMMSSZ`) or GeneralizedTime (`YYYYMMDDHHMMSSZ`) as unix seconds. The
+/// digits are checked to be ASCII digits before they are sliced and parsed.
+fn time_to_unix(tag: u8, s: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(s).ok()?;
+    let all_digits = |digits: &[u8]| digits.iter().all(u8::is_ascii_digit);
+    let (y, rest) = match tag {
+        0x17 if s.len() == 13 && s.as_bytes()[12] == b'Z' && all_digits(&s.as_bytes()[..12]) => {
+            let yy: u32 = s[..2].parse().ok()?;
+            (
+                (if yy < 50 { 2000 + yy } else { 1900 + yy }) as i64,
+                &s[2..12],
+            )
+        }
+        0x18 if s.len() == 15 && s.as_bytes()[14] == b'Z' && all_digits(&s.as_bytes()[..14]) => {
+            (s[..4].parse::<i64>().ok()?, &s[4..14])
+        }
+        _ => return None,
+    };
+    let mo: i64 = rest[..2].parse().ok()?;
+    let d: i64 = rest[2..4].parse().ok()?;
+    let h: i64 = rest[4..6].parse().ok()?;
+    let mi: i64 = rest[6..8].parse().ok()?;
+    let sec: i64 = rest[8..10].parse().ok()?;
+    let days = days_from_civil(y, mo, d);
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + sec).ok()
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
 fn parse_target(raw: &str) -> Result<(String, u16, String), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -894,7 +1031,163 @@ fn make_server_name(sni_str: &str) -> Result<ServerName<'static>, String> {
     }
 }
 
-fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+/// Time left from `now` until `deadline`; `None` once the deadline has been reached.
+fn time_remaining(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())
+}
+
+/// Whether an I/O error is a timeout: `WouldBlock` or `TimedOut`, depending on the platform
+/// and the call.
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// The time limit (`timeout_secs`) of one request as a whole: TCP connect, TLS handshake,
+/// sending the request and reading the response.
+#[derive(Clone, Copy)]
+struct RequestDeadline {
+    at: Instant,
+    limit: Duration,
+}
+
+impl RequestDeadline {
+    /// Starts the limit now; refuses a limit the clock cannot represent.
+    fn start(limit: Duration) -> Result<Self, String> {
+        let at = Instant::now().checked_add(limit).ok_or_else(|| {
+            format!(
+                "Time limit of {} s is too large to be used as a time limit",
+                limit.as_secs()
+            )
+        })?;
+        Ok(Self { at, limit })
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        time_remaining(self.at, Instant::now())
+    }
+
+    /// The error of a request that did not complete within the limit.
+    fn exceeded(&self) -> String {
+        format!(
+            "Request did not complete within the time limit of {} s",
+            self.limit.as_secs()
+        )
+    }
+
+    /// The error of a failed socket read or write of this request: the time-limit error
+    /// when the call timed out, since the socket's timeout is set from the deadline;
+    /// otherwise `{what}: {e}`.
+    fn io_error(&self, what: &str, e: std::io::Error) -> String {
+        if is_timeout(&e) {
+            self.exceeded()
+        } else {
+            format!("{what}: {e}")
+        }
+    }
+
+    /// The error of a failed TCP connect of this request: the time-limit error when the
+    /// connect timed out and the deadline has passed; otherwise `{what}: {e}`.
+    fn connect_error(&self, what: &str, e: std::io::Error) -> String {
+        if is_timeout(&e) && self.remaining().is_none() {
+            self.exceeded()
+        } else {
+            format!("{what}: {e}")
+        }
+    }
+}
+
+/// A TCP stream whose reads and writes each wait at most until the request's deadline.
+struct DeadlineStream {
+    tcp: TcpStream,
+    deadline: RequestDeadline,
+}
+
+impl DeadlineStream {
+    /// The time left, or a `TimedOut` error once the deadline has been reached.
+    fn time_left(&self) -> std::io::Result<Duration> {
+        self.deadline.remaining().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "request time limit reached")
+        })
+    }
+}
+
+/// A failure to set the socket timeout before a read or write, carried inside the
+/// `io::Error` so that callers can tell it apart from other I/O errors.
+#[derive(Debug)]
+struct SocketTimeoutSetupError {
+    direction: &'static str,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for SocketTimeoutSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "setting the socket {} timeout failed: {}",
+            self.direction, self.source
+        )
+    }
+}
+
+impl std::error::Error for SocketTimeoutSetupError {}
+
+/// Whether an I/O error is a failure to set the socket timeout.
+fn is_socket_timeout_setup_failure(e: &std::io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.is::<SocketTimeoutSetupError>())
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.time_left()?;
+        self.tcp.set_read_timeout(Some(left)).map_err(|source| {
+            std::io::Error::other(SocketTimeoutSetupError {
+                direction: "read",
+                source,
+            })
+        })?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let left = self.time_left()?;
+        self.tcp.set_write_timeout(Some(left)).map_err(|source| {
+            std::io::Error::other(SocketTimeoutSetupError {
+                direction: "write",
+                source,
+            })
+        })?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// Connects the TCP stream of one request, with the time left of its deadline.
+fn connect_with_deadline(
+    sock_addr: std::net::SocketAddr,
+    deadline: RequestDeadline,
+    what: &str,
+) -> Result<DeadlineStream, String> {
+    // With no time left the zero duration goes to `connect_timeout`, which refuses it.
+    let connect_time = deadline.remaining().unwrap_or(Duration::ZERO);
+    let tcp = TcpStream::connect_timeout(&sock_addr, connect_time)
+        .map_err(|e| deadline.connect_error(what, e))?;
+    Ok(DeadlineStream { tcp, deadline })
+}
+
+/// Resolves `host:port`, without a time limit, then connects the TCP stream of one request.
+/// The request's time limit `timeout` starts at the connect.
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<DeadlineStream, String> {
     let addr_str = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -905,20 +1198,58 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, St
         .map_err(|e| format!("DNS resolution failed for '{addr_str}': {e}"))?
         .next()
         .ok_or_else(|| format!("DNS lookup returned no addresses for '{addr_str}'"))?;
-    let tcp = TcpStream::connect_timeout(&sock_addr, timeout)
-        .map_err(|e| format!("TCP connect to {addr_str} failed: {e}"))?;
-    tcp.set_read_timeout(Some(timeout)).ok();
-    tcp.set_write_timeout(Some(timeout)).ok();
-    Ok(tcp)
+    let deadline = RequestDeadline::start(timeout)?;
+    connect_with_deadline(
+        sock_addr,
+        deadline,
+        &format!("TCP connect to {addr_str} failed"),
+    )
 }
 
+/// Reads the response until the stream ends, at most `max_bytes`. A read that ends on the
+/// request's time limit is an error, also after the first data, and so is a failure to set
+/// the socket timeout. An interrupted read is retried. Any other read error is an error
+/// before the first data and ends the response after it.
+fn read_bounded(
+    stream: &mut impl Read,
+    max_bytes: usize,
+    deadline: RequestDeadline,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                if out.len() + n > max_bytes {
+                    return Err(format!(
+                        "HTTP response exceeded {max_bytes} byte safety limit"
+                    ));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if is_timeout(&e) => return Err(deadline.exceeded()),
+            Err(e) if is_socket_timeout_setup_failure(&e) || out.is_empty() => {
+                return Err(format!("TLS read failed: {e}"));
+            }
+            Err(_) => return Ok(out),
+        }
+    }
+}
+
+/// Decodes hex text, ignoring whitespace, `:` separators and a leading `0x`. Returns `None`
+/// unless what remains is a non-empty, even number of ASCII hex digits.
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let clean: String = s
         .chars()
         .filter(|c| !c.is_whitespace() && *c != ':')
         .collect();
     let clean = clean.strip_prefix("0x").unwrap_or(&clean);
-    if clean.is_empty() || !clean.len().is_multiple_of(2) {
+    if clean.is_empty()
+        || !clean.len().is_multiple_of(2)
+        || !clean.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
@@ -1203,6 +1534,7 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
     let report = Arc::new(Mutex::new(CertReport::default()));
     let verifier = Arc::new(MtcServerCertVerifier {
         anchors,
+        expect_name: sni_str.clone(),
         inspect_only,
         algs: provider.signature_verification_algorithms,
         report: Arc::clone(&report),
@@ -1222,6 +1554,7 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
         Ok(s) => s,
         Err(e) => return error_json(&e, started.elapsed().as_millis()),
     };
+    let deadline = tcp.deadline;
 
     let conn = match ClientConnection::new(Arc::new(config), server_name) {
         Ok(c) => c,
@@ -1249,8 +1582,8 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
             None,
             None,
             None,
-            Some(&format!("TLS handshake / request failed: {e}")),
-            bootstrapped.as_ref(),
+            Some(&deadline.io_error("TLS handshake / request failed", e)),
+            None,
             started.elapsed().as_millis(),
         );
     }
@@ -1261,28 +1594,24 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
         .negotiated_cipher_suite()
         .map(|c| format!("{:?}", c.suite()));
 
-    let mut raw_resp = Vec::new();
-    match tls.read_to_end(&mut raw_resp) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw_resp.is_empty() => {}
+    let raw_resp = match read_bounded(&mut tls, MAX_HTTP_RESPONSE_BYTES, deadline) {
+        Ok(raw) => raw,
         Err(e) => {
-            if raw_resp.is_empty() {
-                let rep = report.lock().unwrap();
-                return build_result_json(
-                    false,
-                    &anchors_desc,
-                    inspect_only,
-                    &rep,
-                    proto.as_deref(),
-                    cipher.as_deref(),
-                    None,
-                    Some(&format!("TLS read failed: {e}")),
-                    bootstrapped.as_ref(),
-                    started.elapsed().as_millis(),
-                );
-            }
+            let rep = report.lock().unwrap();
+            return build_result_json(
+                false,
+                &anchors_desc,
+                inspect_only,
+                &rep,
+                proto.as_deref(),
+                cipher.as_deref(),
+                None,
+                Some(&e),
+                None,
+                started.elapsed().as_millis(),
+            );
         }
-    }
+    };
 
     let http_parsed = split_http_response(&raw_resp);
     let rep = report.lock().unwrap();
@@ -1478,7 +1807,8 @@ fn build_result_json(
     push_kv_num(&mut out, "elapsedMs", elapsed_ms, true);
     push_kv_str(&mut out, "anchorsDesc", anchors_desc, true);
     push_kv_bool(&mut out, "inspectOnly", inspect_only, true);
-    push_kv_bool(&mut out, "mtcVerified", rep.verified.is_some(), true);
+    // A result that is not `ok` never says the MTC was verified.
+    push_kv_bool(&mut out, "mtcVerified", ok && rep.verified.is_some(), true);
     push_kv_num(&mut out, "certChainLen", rep.cert_chain_len, true);
     push_kv_bool(&mut out, "tlsSigVerified", rep.tls_sig_verified, true);
 
@@ -1512,7 +1842,9 @@ fn build_result_json(
         push_kv_num(&mut out, "verifiedCosigners", ver.verified_cosigners.len(), true);
     }
 
-    if let Some(b) = bootstrapped {
+    // Anchors fetched from the server are handed back only with a successful result, so a
+    // failed first contact does not get them stored for the origin.
+    if let Some(b) = bootstrapped.filter(|_| ok) {
         out.push_str(",\"bootstrappedAnchors\":{");
         push_kv_str(&mut out, "origin", &b.origin, false);
         push_kv_str(&mut out, "logId", &b.anchors.log_id.to_oid_dotted(), true);
@@ -1675,5 +2007,251 @@ mod tests {
     fn chunked_decoder_handles_simple_chunks() {
         let raw = b"5\r\nHello\r\n7\r\n, world\r\n0\r\n\r\n";
         assert_eq!(decode_chunked(raw).as_deref(), Some(&b"Hello, world"[..]));
+    }
+
+    #[test]
+    fn decode_hex_accepts_only_ascii_hex_digits() {
+        // Four bytes of UTF-8: an even length whose second byte pair splits the `é`.
+        assert_eq!(decode_hex("aé1"), None);
+        assert_eq!(decode_hex("+a"), None);
+        assert_eq!(decode_hex("0g"), None);
+        assert_eq!(decode_hex("0a:FF"), Some(vec![0x0a, 0xff]));
+        assert_eq!(decode_hex("0x0aff"), Some(vec![0x0a, 0xff]));
+    }
+
+    /// A report whose certificate verified, and anchors bootstrapped for an example origin,
+    /// both built from the bundled test-pki files.
+    fn verified_report_and_bootstrapped_anchors() -> (CertReport, BootstrappedAnchors) {
+        let (anchors, raw_pk) = build_anchors_from_bootstrap(
+            EMBEDDED_ANCHORS_TXT.as_bytes(),
+            EMBEDDED_COSIGNER_PUB_DER,
+        )
+        .expect("bundled anchors");
+        let verified = verify_standalone_mtc(EMBEDDED_SAMPLE_MTC_DER, &anchors)
+            .expect("bundled sample verifies");
+        let rep = CertReport {
+            raw_cert_der: Some(EMBEDDED_SAMPLE_MTC_DER.to_vec()),
+            cert_chain_len: 1,
+            is_mtc_cert: Some(true),
+            inspected: Some(verified.inspected.clone()),
+            verified: Some(verified),
+            ..CertReport::default()
+        };
+        let bootstrapped = BootstrappedAnchors {
+            origin: "https://example.test".to_string(),
+            anchors,
+            cosigner_key_hex: hex(&raw_pk),
+            cosigner_key_sha256: hex(&mtc::sha256(&raw_pk)),
+        };
+        (rep, bootstrapped)
+    }
+
+    /// The result of a fetch over `rep` and `bootstrapped`, failed or successful.
+    fn fetch_result_json(ok: bool, rep: &CertReport, bootstrapped: &BootstrappedAnchors) -> String {
+        let error = (!ok).then_some("TLS handshake / request failed: example failure");
+        build_result_json(
+            ok,
+            "example anchors",
+            false,
+            rep,
+            None,
+            None,
+            None,
+            error,
+            Some(bootstrapped),
+            0,
+        )
+    }
+
+    #[test]
+    fn result_says_mtc_verified_only_when_ok() {
+        let (rep, bootstrapped) = verified_report_and_bootstrapped_anchors();
+        let failed = fetch_result_json(false, &rep, &bootstrapped);
+        assert!(failed.contains("\"ok\":false"), "{failed}");
+        assert!(failed.contains("\"mtcVerified\":false"), "{failed}");
+        let succeeded = fetch_result_json(true, &rep, &bootstrapped);
+        assert!(succeeded.contains("\"ok\":true"), "{succeeded}");
+        assert!(succeeded.contains("\"mtcVerified\":true"), "{succeeded}");
+    }
+
+    #[test]
+    fn result_carries_bootstrapped_anchors_only_when_ok() {
+        let (rep, bootstrapped) = verified_report_and_bootstrapped_anchors();
+        let failed = fetch_result_json(false, &rep, &bootstrapped);
+        assert!(!failed.contains("bootstrappedAnchors"), "{failed}");
+        let succeeded = fetch_result_json(true, &rep, &bootstrapped);
+        assert!(
+            succeeded.contains("\"bootstrappedAnchors\":{\"origin\":\"https://example.test\""),
+            "{succeeded}"
+        );
+    }
+
+    /// A DER `Name` with one commonName attribute, as a UTF8String.
+    fn name_with_cn(cn: &str) -> Vec<u8> {
+        let oid = der::tlv(0x06, &[0x55, 0x04, 0x03]);
+        let value = der::tlv(0x0c, cn.as_bytes());
+        let attribute = der::tlv(der::TAG_SEQUENCE, &[oid, value].concat());
+        let rdn = der::tlv(0x31, &attribute);
+        der::tlv(der::TAG_SEQUENCE, &rdn)
+    }
+
+    /// 2026-01-01T00:00:00Z and 2027-01-01T00:00:00Z as unix seconds.
+    const EXAMPLE_NOT_BEFORE: u64 = 1_767_225_600;
+    const EXAMPLE_NOT_AFTER: u64 = 1_798_761_600;
+
+    /// A DER `Validity` from [`EXAMPLE_NOT_BEFORE`] (UTCTime) to [`EXAMPLE_NOT_AFTER`]
+    /// (GeneralizedTime).
+    fn example_validity() -> Vec<u8> {
+        let not_before = der::tlv(0x17, b"260101000000Z");
+        let not_after = der::tlv(0x18, b"20270101000000Z");
+        der::tlv(der::TAG_SEQUENCE, &[not_before, not_after].concat())
+    }
+
+    #[test]
+    fn server_name_check_compares_the_subject_cn_without_ascii_case() {
+        assert_eq!(
+            check_server_name(&name_with_cn("Example.TEST"), "example.test"),
+            Ok(())
+        );
+        assert_eq!(
+            check_server_name(&name_with_cn("other.test"), "example.test"),
+            Err("hostname mismatch: certificate CN is Some(\"other.test\"), expected 'example.test'"
+                .to_string())
+        );
+    }
+
+    #[test]
+    fn validity_check_accepts_only_times_inside_the_window() {
+        let validity = example_validity();
+        assert_eq!(check_validity_window(&validity, EXAMPLE_NOT_BEFORE), Ok(()));
+        assert_eq!(
+            check_validity_window(&validity, EXAMPLE_NOT_BEFORE + 86_400),
+            Ok(())
+        );
+        assert_eq!(check_validity_window(&validity, EXAMPLE_NOT_AFTER), Ok(()));
+        assert_eq!(
+            check_validity_window(&validity, EXAMPLE_NOT_BEFORE - 1),
+            Err(format!(
+                "certificate outside its validity window (unix {} not in [{EXAMPLE_NOT_BEFORE}, {EXAMPLE_NOT_AFTER}])",
+                EXAMPLE_NOT_BEFORE - 1
+            ))
+        );
+        assert_eq!(
+            check_validity_window(&validity, EXAMPLE_NOT_AFTER + 1),
+            Err(format!(
+                "certificate outside its validity window (unix {} not in [{EXAMPLE_NOT_BEFORE}, {EXAMPLE_NOT_AFTER}])",
+                EXAMPLE_NOT_AFTER + 1
+            ))
+        );
+    }
+
+    #[test]
+    fn validity_check_fails_on_a_field_it_cannot_parse() {
+        // A UTCTime one digit short.
+        let not_before = der::tlv(0x17, b"26010100000Z");
+        let not_after = der::tlv(0x18, b"20270101000000Z");
+        let validity = der::tlv(der::TAG_SEQUENCE, &[not_before, not_after].concat());
+        assert_eq!(
+            check_validity_window(&validity, EXAMPLE_NOT_BEFORE),
+            Err("cannot parse the validity field".to_string())
+        );
+    }
+
+    #[test]
+    fn remaining_time_counts_down_to_none() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        assert_eq!(time_remaining(deadline, now), Some(Duration::from_secs(3)));
+        assert_eq!(
+            time_remaining(deadline, now + Duration::from_secs(1)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(time_remaining(deadline, deadline), None);
+        assert_eq!(
+            time_remaining(deadline, deadline + Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn read_bounded_fails_on_a_response_over_the_maximum() {
+        let deadline = RequestDeadline::start(Duration::from_secs(10)).expect("deadline");
+        let mut oversized = std::io::repeat(b'a').take(MAX_HTTP_RESPONSE_BYTES as u64 + 1);
+        assert_eq!(
+            read_bounded(&mut oversized, MAX_HTTP_RESPONSE_BYTES, deadline),
+            Err(format!(
+                "HTTP response exceeded {MAX_HTTP_RESPONSE_BYTES} byte safety limit"
+            ))
+        );
+    }
+
+    /// The fetch request of the main fetch alone (inspect mode, no anchors) to a local port,
+    /// with a time limit of 1 s.
+    fn local_fetch_request(port: u16) -> String {
+        format!("url=https://127.0.0.1:{port}/\ninspect_only=1\ntimeout_secs=1")
+    }
+
+    #[test]
+    fn request_fails_when_its_time_limit_runs_out() {
+        // A listener that accepts the TCP connection and never sends anything.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let port = listener.local_addr().expect("listener address").port();
+        let silent_server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept the client");
+            let _ = peer.read_to_end(&mut Vec::new());
+        });
+
+        let started = Instant::now();
+        let json = handle_fetch_request(&local_fetch_request(port));
+        let elapsed = started.elapsed();
+
+        assert!(json.contains("\"ok\":false"), "{json}");
+        assert!(
+            json.contains("\"error\":\"Request did not complete within the time limit of 1 s\""),
+            "{json}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "failed after {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "failed after {elapsed:?}");
+        silent_server.join().expect("silent server thread");
+    }
+
+    #[test]
+    fn request_fails_when_a_slow_server_outlasts_its_time_limit() {
+        // A listener that discards what the client sends, then announces a 16384-byte
+        // handshake record and sends one zero byte of it every 200 ms, for at most 6 s.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let port = listener.local_addr().expect("listener address").port();
+        let slow_server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept the client");
+            peer.set_read_timeout(Some(Duration::from_millis(100)))
+                .expect("server read timeout");
+            let mut discard = [0u8; 4096];
+            while matches!(peer.read(&mut discard), Ok(n) if n > 0) {}
+            let started = Instant::now();
+            let mut sent = peer.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+            while sent.is_ok() && started.elapsed() < Duration::from_secs(6) {
+                std::thread::sleep(Duration::from_millis(200));
+                sent = peer.write_all(&[0]);
+            }
+        });
+
+        let started = Instant::now();
+        let json = handle_fetch_request(&local_fetch_request(port));
+        let elapsed = started.elapsed();
+
+        assert!(json.contains("\"ok\":false"), "{json}");
+        assert!(
+            json.contains("\"error\":\"Request did not complete within the time limit of 1 s\""),
+            "{json}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "failed after {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "failed after {elapsed:?}");
+        slow_server.join().expect("slow server thread");
     }
 }

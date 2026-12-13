@@ -16,7 +16,9 @@ verification for any URL/file on an Android phone (`arm64-v8a`, Android 8.0+ / A
   automatically falls back to Android's native `HttpsURLConnection` and system CA trust
   store.
 - **Kun MTC (fail-closed):** Requires a valid MTC (`id-alg-mtcProof`, RFC 9162 Merkle
-  inclusion proof, and ML-DSA-65 cosignature quorum) and rejects standard X.509 servers.
+  inclusion proof, ML-DSA-65 cosignature quorum, a subject CN equal to the server name
+  without regard to ASCII case, and the current time between notBefore and notAfter, both
+  inclusive) and rejects standard X.509 servers.
 - **Kun X.509:** Fetches the URL using Android's native `HttpsURLConnection` and platform
   CA trust store, showing X.509 certificate details or the exact platform rejection when a
   server presents an MTC.
