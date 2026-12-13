@@ -10,17 +10,17 @@ on:
   push:
     branches: [main]
     paths:
-      - "android-test/rust-core/**"
+      - "android-test/**"
       - ".github/workflows/android-test.yml"
       - ".gitea/workflows/android-test.yml"
   pull_request:
     paths:
-      - "android-test/rust-core/**"
+      - "android-test/**"
       - ".github/workflows/android-test.yml"
       - ".gitea/workflows/android-test.yml"
 
 jobs:
-  android_test.yml:
+  android-test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     container:

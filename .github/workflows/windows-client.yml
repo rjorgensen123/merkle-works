@@ -37,7 +37,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Use the Rust the client asks for
+      - name: Use the Rust the code asks for
         run: |
           RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
           rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt

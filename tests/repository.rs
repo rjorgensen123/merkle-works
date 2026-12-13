@@ -171,6 +171,30 @@ const WORKFLOWS: &[(&str, &[&str], &[&str])] = &[
         ],
         &["cargo deny check"],
     ),
+    (
+        "windows-client.yml",
+        &[
+            "windows-client/**",
+            ".github/workflows/windows-client.yml",
+            ".gitea/workflows/windows-client.yml",
+        ],
+        &[
+            "cargo clippy --all-targets --locked",
+            "cargo test --locked --all-targets",
+        ],
+    ),
+    (
+        "android-test.yml",
+        &[
+            "android-test/**",
+            ".github/workflows/android-test.yml",
+            ".gitea/workflows/android-test.yml",
+        ],
+        &[
+            "cargo clippy --all-targets --locked",
+            "cargo test --locked --all-targets",
+        ],
+    ),
 ];
 
 /// Each workflow exists on both platforms, runs on its paths, holds its steps, and the
