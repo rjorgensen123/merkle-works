@@ -29,7 +29,12 @@ certificate `signatureAlgorithm`:
   3. Reconstructs `TBSCertificateLogEntry` and `MTCLogEntry`, evaluates the RFC 9162
      SHA-256 Merkle inclusion proof to the subtree hash, verifies ML-DSA-65 cosignatures
      over `CosignedSubtree` (`subtree/v1\n\0`, timestamp `0`), and enforces the quorum.
-  4. If no MTC trust anchors were pre-configured and the server presents a demo cosigner
+  4. Checks that the subject commonName equals the server name (the `--sni` value, or
+     else the target host), compared without regard to ASCII case.
+  5. Checks that the current time lies between `notBefore` and `notAfter`, both
+     inclusive. If this check or the one before fails, the TLS handshake fails with an
+     error that names the check and the values compared.
+  6. If no MTC trust anchors were pre-configured and the server presents a demo cosigner
      under RFC 5612 PEN `32473.*` (or `--bootstrap-test-pki` is passed), fetches strictly
      `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` over HTTPS and verifies the
      MTC on a fresh TLS connection. Unknown non-demo MTC cosigners fail closed.

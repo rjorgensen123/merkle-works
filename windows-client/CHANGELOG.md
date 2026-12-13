@@ -15,6 +15,40 @@ semantic version independently of the root library crate.
   limit fails with an error naming `--timeout`, also when part of the response has
   arrived. A failure to set the socket timeout is no longer ignored: the socket read or
   write it was set for is not made, and fails with an error that says what failed.
+- A response to the main request is printed only when it is complete. Interim 1xx header
+  blocks at its start are skipped, each of them complete, and a stream that ends after
+  them is incomplete. For the final response: its header block ends, a body with
+  `Content-Length` has at least that many bytes, a chunked body has its terminating
+  chunk, and a body with neither ended with a TLS `close_notify` (a 204 or 304 response
+  has no body). Otherwise the client fails with an error that says what is missing and
+  prints nothing of the response, so a response cut short by a party in the path is no
+  longer printed with exit code 0. A read error after the first data, other than the
+  connection ending without `close_notify`, is an error instead of the end of the
+  response. The `/test-pki/` bootstrap fetch likewise refuses a body with neither
+  `Content-Length` nor chunked transfer coding whose connection ended without
+  `close_notify`.
+- A Merkle Tree Certificate that verifies against the trust anchors is also checked
+  against the connection: its subject commonName must equal the server name (without
+  regard to ASCII case) and the current time must lie between `notBefore` and `notAfter`,
+  both inclusive. Before, a certificate from the trusted log and cosigners was accepted
+  for any host and also after it had expired, if the server held its key. A failing
+  check fails the TLS handshake with an error that names the check and the values.
+
+### Fixed
+
+- Hex values (`--log-id`, `--cosigner`, key files and `anchors.txt`, also one fetched by
+  the `/test-pki/` bootstrap) are accepted only when they consist of ASCII hex digits,
+  after whitespace, `:` and a leading `0x` are removed. Text with a character outside
+  ASCII, such as `log_id = aé1`, made the client panic and end; it is now handled as
+  invalid hex, as other text that is not hex already was.
+- Text from the remote party is escaped before it is printed: the HTTP response, the
+  issuer, subject and validity of the certificate, the WebPKI verification error in the
+  certificate report, the error of a failed TLS handshake or TLS read, and the error
+  texts that quote the HTTP status line, the `Content-Length` value, a chunk size or a
+  value from `anchors.txt`. Every character outside printable ASCII becomes `\u{<hex>}`
+  and a backslash becomes `\\`; a line break in the response, LF or CRLF, is printed as a
+  line feed. Before, a server could send control characters and terminal escape sequences
+  straight to the terminal.
 
 ## [0.4.0] — 2026-12-13
 

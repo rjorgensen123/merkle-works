@@ -195,6 +195,11 @@ impl ServerCertVerifier for HybridCertVerifier {
             match verify_standalone_mtc(end_entity.as_ref(), anchors) {
                 Ok(verified) => {
                     rep.inspected = Some(verified.inspected.clone());
+                    // The relying party's own checks: the name, then the validity time.
+                    let parsed = &verified.inspected.parsed;
+                    check_mtc_server_name(&parsed.subject_der, &server_name.to_str())
+                        .and_then(|()| check_mtc_validity(&parsed.validity_der, now.as_secs()))
+                        .map_err(TlsError::General)?;
                     rep.verified = Some(verified);
                     Ok(ServerCertVerified::assertion())
                 }
@@ -676,10 +681,15 @@ fn load_cert_der(path: &PathBuf) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
+/// Decodes hex text, ignoring whitespace, `:` separators and a leading `0x`. Only ASCII hex
+/// digits are accepted, so the byte slicing below never cuts inside a character.
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace() && *c != ':').collect();
     let clean = clean.strip_prefix("0x").unwrap_or(&clean);
-    if clean.is_empty() || !clean.len().is_multiple_of(2) {
+    if clean.is_empty()
+        || !clean.len().is_multiple_of(2)
+        || !clean.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
@@ -745,6 +755,138 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
+/// Make text from the remote party safe to print. Every character outside printable ASCII
+/// (0x20-0x7E) becomes `\u{<hex>}` and the backslash becomes `\\`, so the text cannot carry
+/// control characters or terminal escapes. With `keep_line_feeds` a line feed stays a line
+/// feed, and a carriage return followed by a line feed becomes a line feed.
+fn escape_remote_text(text: &str, keep_line_feeds: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ' '..='~' => out.push(c),
+            '\n' if keep_line_feeds => out.push(c),
+            '\r' if keep_line_feeds && chars.peek() == Some(&'\n') => {}
+            _ => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+        }
+    }
+    out
+}
+
+/// The first commonName (2.5.4.3) attribute value of a DER `Name`.
+fn extract_cn(name_der: &[u8]) -> Option<String> {
+    let (name, _) = der::read_tlv(name_der).ok()?;
+    if name.tag != 0x30 {
+        return None;
+    }
+    let mut rest = name.content;
+    while let Ok((set, r)) = der::read_tlv(rest) {
+        if set.tag != 0x31 {
+            break;
+        }
+        rest = r;
+        let mut s = set.content;
+        while let Ok((atv, r)) = der::read_tlv(s) {
+            if atv.tag != 0x30 {
+                break;
+            }
+            s = r;
+            if let Ok((oid, r2)) = der::read_tlv(atv.content)
+                && oid.tag == 0x06
+                && oid.content == [0x55, 0x04, 0x03]
+                && let Ok((val, _)) = der::read_tlv(r2)
+                && matches!(val.tag, 0x0c | 0x13 | 0x14 | 0x16)
+            {
+                return String::from_utf8(val.content.to_vec()).ok();
+            }
+        }
+    }
+    None
+}
+
+/// notBefore/notAfter of a DER `Validity` as unix seconds.
+fn parse_validity(validity_der: &[u8]) -> Option<(u64, u64)> {
+    let (validity, _) = der::read_tlv(validity_der).ok()?;
+    if validity.tag != 0x30 {
+        return None;
+    }
+    let (not_before, r) = der::read_tlv(validity.content).ok()?;
+    let (not_after, _) = der::read_tlv(r).ok()?;
+    Some((
+        time_to_unix(not_before.tag, not_before.content)?,
+        time_to_unix(not_after.tag, not_after.content)?,
+    ))
+}
+
+/// UTCTime (`YYMMDDHHMMSSZ`) or GeneralizedTime (`YYYYMMDDHHMMSSZ`) as unix seconds. The
+/// digits are checked to be ASCII digits before they are sliced and parsed.
+fn time_to_unix(tag: u8, s: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(s).ok()?;
+    let all_digits = |digits: &[u8]| digits.iter().all(u8::is_ascii_digit);
+    let (y, rest) = match tag {
+        0x17 if s.len() == 13 && s.as_bytes()[12] == b'Z' && all_digits(&s.as_bytes()[..12]) => {
+            let yy: u32 = s[..2].parse().ok()?;
+            (
+                (if yy < 50 { 2000 + yy } else { 1900 + yy }) as i64,
+                &s[2..12],
+            )
+        }
+        0x18 if s.len() == 15 && s.as_bytes()[14] == b'Z' && all_digits(&s.as_bytes()[..14]) => {
+            (s[..4].parse::<i64>().ok()?, &s[4..14])
+        }
+        _ => return None,
+    };
+    let mo: i64 = rest[..2].parse().ok()?;
+    let d: i64 = rest[2..4].parse().ok()?;
+    let h: i64 = rest[4..6].parse().ok()?;
+    let mi: i64 = rest[6..8].parse().ok()?;
+    let sec: i64 = rest[8..10].parse().ok()?;
+    let days = days_from_civil(y, mo, d);
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + sec).ok()
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// The name check of a verified MTC: the subject's commonName equals `server_name`,
+/// compared without regard to ASCII case. The error quotes the CN unescaped; it reaches the
+/// user as a handshake error, which [`RequestDeadline::io_error`] escapes.
+fn check_mtc_server_name(subject_der: &[u8], server_name: &str) -> Result<(), String> {
+    match extract_cn(subject_der) {
+        Some(cn) if cn.eq_ignore_ascii_case(server_name) => Ok(()),
+        Some(cn) => Err(format!(
+            "MTC name check failed: certificate subject CN '{cn}' does not match the server name '{server_name}'"
+        )),
+        None => Err(format!(
+            "MTC name check failed: no commonName could be read from the certificate subject; server name is '{server_name}'"
+        )),
+    }
+}
+
+/// The time check of a verified MTC: `now_secs` (unix seconds) lies between notBefore and
+/// notAfter, both inclusive.
+fn check_mtc_validity(validity_der: &[u8], now_secs: u64) -> Result<(), String> {
+    match parse_validity(validity_der) {
+        Some((not_before, not_after)) if not_before <= now_secs && now_secs <= not_after => Ok(()),
+        Some((not_before, not_after)) => Err(format!(
+            "MTC validity check failed: current time {now_secs} (unix seconds) is outside the certificate validity [{not_before}, {not_after}]"
+        )),
+        None => Err(
+            "MTC validity check failed: the certificate validity field cannot be parsed"
+                .to_string(),
+        ),
+    }
+}
+
 struct ParsedAnchorsTxt {
     log_id: TrustAnchorId,
     cosigner_id: TrustAnchorId,
@@ -754,15 +896,16 @@ struct ParsedAnchorsTxt {
 
 fn parse_trust_anchor_id(raw: &str) -> Result<TrustAnchorId, String> {
     let trimmed = raw.trim();
+    let shown = escape_remote_text(trimmed, false);
     if trimmed.contains('.') {
         TrustAnchorId::from_oid_dotted(trimmed)
-            .map_err(|e| format!("invalid dotted trust anchor ID '{trimmed}': {e}"))
+            .map_err(|e| format!("invalid dotted trust anchor ID '{shown}': {e}"))
     } else if let Some(bytes) = decode_hex(trimmed) {
         TrustAnchorId::from_binary(&bytes)
-            .map_err(|e| format!("invalid hex trust anchor ID '{trimmed}': {e}"))
+            .map_err(|e| format!("invalid hex trust anchor ID '{shown}': {e}"))
     } else {
         TrustAnchorId::from_oid_dotted(trimmed)
-            .map_err(|e| format!("invalid trust anchor ID '{trimmed}': {e}"))
+            .map_err(|e| format!("invalid trust anchor ID '{shown}': {e}"))
     }
 }
 
@@ -786,10 +929,12 @@ fn parse_anchors_txt(text: &str) -> Result<ParsedAnchorsTxt, String> {
             "log_id" => log_id = Some(parse_trust_anchor_id(val)?),
             "cosigner_id" => cosigner_id = Some(parse_trust_anchor_id(val)?),
             "quorum" => {
-                quorum = Some(
-                    val.parse::<usize>()
-                        .map_err(|_| format!("invalid quorum '{val}' in anchors.txt"))?,
-                );
+                quorum = Some(val.parse::<usize>().map_err(|_| {
+                    format!(
+                        "invalid quorum '{}' in anchors.txt",
+                        escape_remote_text(val, false)
+                    )
+                })?);
             }
             "cosigner_public_key" => {
                 let fname = val
@@ -826,7 +971,20 @@ fn is_allowed_bootstrap_path(path: &str) -> bool {
     matches!(path, BOOTSTRAP_ANCHORS_PATH | BOOTSTRAP_COSIGNER_PUB_PATH)
 }
 
-fn parse_http_200_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+/// How the response stream of a request ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamEnd {
+    /// The stream ended with a proper close (for TLS, the peer's `close_notify`).
+    Closed,
+    /// The connection ended without a proper TLS close (`UnexpectedEof` after the first data).
+    UnexpectedEof,
+}
+
+/// The error of a response with neither `Content-Length` nor chunked transfer coding whose
+/// connection ended without a proper TLS close: its end cannot be told from a cut.
+const UNFRAMED_RESPONSE_WITHOUT_CLOSE: &str = "incomplete HTTP response: it has neither Content-Length nor chunked transfer coding, and the connection ended without a TLS close_notify";
+
+fn parse_http_200_body(raw: &[u8], end: StreamEnd) -> Result<Vec<u8>, String> {
     let sep = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -839,7 +997,10 @@ fn parse_http_200_body(raw: &[u8]) -> Result<Vec<u8>, String> {
     let proto = status_parts.next().unwrap_or("");
     let code = status_parts.next().unwrap_or("");
     if !proto.starts_with("HTTP/1.") || code != "200" {
-        return Err(format!("unexpected HTTP status '{status_line}' (expected 200 OK)"));
+        return Err(format!(
+            "unexpected HTTP status '{}' (expected 200 OK)",
+            escape_remote_text(status_line, false)
+        ));
     }
 
     let mut content_length: Option<usize> = None;
@@ -849,10 +1010,9 @@ fn parse_http_200_body(raw: &[u8]) -> Result<Vec<u8>, String> {
             let lname = name.trim().to_ascii_lowercase();
             let v = val.trim();
             if lname == "content-length" {
-                content_length = Some(
-                    v.parse::<usize>()
-                        .map_err(|_| format!("invalid Content-Length '{v}'"))?,
-                );
+                content_length = Some(v.parse::<usize>().map_err(|_| {
+                    format!("invalid Content-Length '{}'", escape_remote_text(v, false))
+                })?);
             } else if lname == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
                 chunked = true;
             }
@@ -876,6 +1036,9 @@ fn parse_http_200_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         }
         raw_body[..cl].to_vec()
     } else {
+        if end == StreamEnd::UnexpectedEof {
+            return Err(UNFRAMED_RESPONSE_WITHOUT_CLOSE.into());
+        }
         if raw_body.len() > MAX_BOOTSTRAP_BODY_BYTES {
             return Err(format!(
                 "bootstrap response too large ({} bytes > {MAX_BOOTSTRAP_BODY_BYTES})",
@@ -901,8 +1064,12 @@ fn decode_chunked_body(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, St
         let size_line = std::str::from_utf8(&input[..crlf])
             .map_err(|_| "malformed chunked encoding: non-UTF-8 chunk size")?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let chunk_len = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| format!("malformed chunked encoding: invalid size '{size_hex}'"))?;
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
+            format!(
+                "malformed chunked encoding: invalid size '{}'",
+                escape_remote_text(size_hex, false)
+            )
+        })?;
         input = &input[crlf + 2..];
         if chunk_len == 0 {
             break;
@@ -917,6 +1084,76 @@ fn decode_chunked_body(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, St
         input = &input[chunk_len + 2..];
     }
     Ok(out)
+}
+
+/// Checks that the final response of the main request is complete, before any of it is
+/// printed. Interim 1xx header blocks at the start are skipped, each of them complete. For
+/// the final response: the header block ends with an empty line; a 204 or 304 response has
+/// no body; a chunked body has its terminating chunk; a body with `Content-Length` is at
+/// least that long; a body with neither ended with a proper TLS close.
+fn check_http_response_complete(response: &[u8], end: StreamEnd) -> Result<(), String> {
+    let mut rest = response;
+    let mut after_interim = false;
+    let (header_text, body) = loop {
+        if after_interim && rest.is_empty() {
+            return Err(
+                "incomplete HTTP response: the stream ends after an interim 1xx response, without a final response"
+                    .into(),
+            );
+        }
+        let sep = rest
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or("incomplete HTTP response: the header block does not end with an empty line")?;
+        let header_text = String::from_utf8_lossy(&rest[..sep]);
+        let body = &rest[sep + 4..];
+        let status_line = header_text.split("\r\n").next().unwrap_or("");
+        let code = status_line.split_whitespace().nth(1).unwrap_or("");
+        let is_code = code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit());
+        if is_code && code.starts_with('1') {
+            rest = body;
+            after_interim = true;
+            continue;
+        }
+        if is_code && (code == "204" || code == "304") {
+            return Ok(());
+        }
+        break (header_text, body);
+    };
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in header_text.split("\r\n").skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            let name = name.trim();
+            let v = val.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = Some(v.parse::<usize>().map_err(|_| {
+                    format!("invalid Content-Length '{}'", escape_remote_text(v, false))
+                })?);
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    if chunked {
+        decode_chunked_body(body, MAX_HTTP_RESPONSE_BYTES).map_err(|e| {
+            format!("incomplete HTTP response: the chunked body has no terminating chunk ({e})")
+        })?;
+    } else if let Some(cl) = content_length {
+        if body.len() < cl {
+            return Err(format!(
+                "incomplete HTTP response: the body has {} of the {cl} bytes given by Content-Length",
+                body.len()
+            ));
+        }
+    } else if end == StreamEnd::UnexpectedEof {
+        return Err(UNFRAMED_RESPONSE_WITHOUT_CLOSE.into());
+    }
+    Ok(())
 }
 
 /// Time left from `now` until `deadline`; `None` once the deadline has been reached.
@@ -969,12 +1206,13 @@ impl RequestDeadline {
 
     /// The error of a failed socket read or write of this request: the time-limit error
     /// when the call timed out, since the socket's timeout is set from the deadline;
-    /// otherwise `{what}: {e}`.
+    /// otherwise `{what}: {e}`, with the text of `e` escaped, since the error of a failed
+    /// TLS handshake can quote the peer's certificate.
     fn io_error(&self, what: &str, e: std::io::Error) -> String {
         if is_timeout(&e) {
             self.exceeded()
         } else {
-            format!("{what}: {e}")
+            format!("{what}: {}", escape_remote_text(&e.to_string(), false))
         }
     }
 
@@ -1074,36 +1312,40 @@ fn connect_with_deadline(
     Ok(DeadlineStream { tcp, deadline })
 }
 
+/// Reads the response until the stream ends, at most `max_bytes`. A read error is an error,
+/// except `UnexpectedEof` after the first data, which ends the stream and is returned as
+/// [`StreamEnd::UnexpectedEof`] for the caller to judge.
 fn read_bounded(
     stream: &mut impl Read,
     max_bytes: usize,
     deadline: RequestDeadline,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, StreamEnd), String> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
         match stream.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => return Ok((out, StreamEnd::Closed)),
             Ok(n) => {
                 if out.len() + n > max_bytes {
                     return Err(format!("HTTP response exceeded {max_bytes} byte safety limit"));
                 }
                 out.extend_from_slice(&buf[..n]);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() => break,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() => {
+                return Ok((out, StreamEnd::UnexpectedEof));
+            }
             Err(e) if is_timeout(&e) => return Err(deadline.exceeded()),
             Err(e) if is_socket_timeout_setup_failure(&e) => {
                 return Err(format!("TLS read failed: {e}"));
             }
             Err(e) => {
-                if !out.is_empty() {
-                    break;
-                }
-                return Err(format!("TLS read failed: {e}"));
+                return Err(format!(
+                    "TLS read failed: {}",
+                    escape_remote_text(&e.to_string(), false)
+                ));
             }
         }
     }
-    Ok(out)
 }
 
 fn fetch_bootstrap_file(
@@ -1155,8 +1397,8 @@ fn fetch_bootstrap_file(
         .and_then(|_| tls.flush())
         .map_err(|e| deadline.io_error(&format!("HTTPS bootstrap request for {path} failed"), e))?;
 
-    let raw = read_bounded(&mut tls, MAX_BOOTSTRAP_BODY_BYTES + 8192, deadline)?;
-    parse_http_200_body(&raw).map_err(|e| format!("bootstrap fetch {path} failed: {e}"))
+    let (raw, end) = read_bounded(&mut tls, MAX_BOOTSTRAP_BODY_BYTES + 8192, deadline)?;
+    parse_http_200_body(&raw, end).map_err(|e| format!("bootstrap fetch {path} failed: {e}"))
 }
 
 fn bootstrap_anchors_over_https(
@@ -1375,9 +1617,18 @@ fn print_inspected(insp: &InspectedMtc) {
     println!("  Serial              : 0x{:016x}", insp.parsed.serial);
     println!("  Log Number          : {}", insp.log_number);
     println!("  Log Entry Index     : {}", insp.index);
-    println!("  Issuer              : {}", der::format_dn(&insp.parsed.issuer_der));
-    println!("  Subject             : {}", der::format_dn(&insp.parsed.subject_der));
-    println!("  Validity            : {}", der::format_validity(&insp.parsed.validity_der));
+    println!(
+        "  Issuer              : {}",
+        escape_remote_text(&der::format_dn(&insp.parsed.issuer_der), false)
+    );
+    println!(
+        "  Subject             : {}",
+        escape_remote_text(&der::format_dn(&insp.parsed.subject_der), false)
+    );
+    println!(
+        "  Validity            : {}",
+        escape_remote_text(&der::format_validity(&insp.parsed.validity_der), false)
+    );
     println!("  SPKI Algorithm OID  : {}", insp.spki_alg_oid);
     println!("  SPKI SHA-256        : {}", hex(&insp.spki_hash));
     println!("  Leaf Hash           : {}", hex(&insp.leaf_hash));
@@ -1477,7 +1728,8 @@ fn execute_https_get(
 
     let proto = tls.conn.protocol_version();
     let cipher = tls.conn.negotiated_cipher_suite().map(|c| c.suite());
-    let response = read_bounded(&mut tls, MAX_HTTP_RESPONSE_BYTES, deadline)?;
+    let (response, end) = read_bounded(&mut tls, MAX_HTTP_RESPONSE_BYTES, deadline)?;
+    check_http_response_complete(&response, end)?;
     Ok(HttpsGetResult {
         proto,
         cipher,
@@ -1502,15 +1754,21 @@ fn dump_cert_if_requested(args: &Args, rep: &CertReport) {
 fn print_http_response(response: &[u8], full_body: bool) {
     println!("=== HTTP Response ({} bytes) ===", response.len());
     if full_body || response.len() <= BODY_PREVIEW_BYTES {
-        println!("{}", String::from_utf8_lossy(response));
+        println!(
+            "{}",
+            escape_remote_text(&String::from_utf8_lossy(response), true)
+        );
         return;
     }
     if let Some(sep) = response.windows(4).position(|w| w == b"\r\n\r\n") {
-        let headers = String::from_utf8_lossy(&response[..sep]);
+        let headers = escape_remote_text(&String::from_utf8_lossy(&response[..sep]), true);
         let body = &response[sep + 4..];
         println!("{headers}\r\n");
         let preview_len = body.len().min(BODY_PREVIEW_BYTES);
-        println!("{}", String::from_utf8_lossy(&body[..preview_len]));
+        println!(
+            "{}",
+            escape_remote_text(&String::from_utf8_lossy(&body[..preview_len]), true)
+        );
         if body.len() > preview_len {
             println!(
                 "... [body truncated: showed {preview_len} of {} bytes; pass --full-body to print all]",
@@ -1520,7 +1778,10 @@ fn print_http_response(response: &[u8], full_body: bool) {
     } else {
         println!(
             "{}\n... [truncated: showed {BODY_PREVIEW_BYTES} of {} bytes; pass --full-body to print all]",
-            String::from_utf8_lossy(&response[..BODY_PREVIEW_BYTES]),
+            escape_remote_text(
+                &String::from_utf8_lossy(&response[..BODY_PREVIEW_BYTES]),
+                true
+            ),
             response.len()
         );
     }
@@ -1677,9 +1938,18 @@ fn run_network(args: &Args) -> Result<(), String> {
 fn print_x509_summary(summary: &X509Summary) {
     println!("=== Standard X.509 Certificate ===");
     println!("  Signature Algorithm : {}", summary.sig_alg_oid);
-    println!("  Issuer              : {}", der::format_dn(&summary.issuer_der));
-    println!("  Subject             : {}", der::format_dn(&summary.subject_der));
-    println!("  Validity            : {}", der::format_validity(&summary.validity_der));
+    println!(
+        "  Issuer              : {}",
+        escape_remote_text(&der::format_dn(&summary.issuer_der), false)
+    );
+    println!(
+        "  Subject             : {}",
+        escape_remote_text(&der::format_dn(&summary.subject_der), false)
+    );
+    println!(
+        "  Validity            : {}",
+        escape_remote_text(&der::format_validity(&summary.validity_der), false)
+    );
     println!("  SPKI Algorithm OID  : {}", summary.spki_alg_oid);
 }
 
@@ -1713,7 +1983,10 @@ fn print_report(rep: &CertReport, inspect_only: bool, used_demo_bootstrap: bool)
             } else if inspect_only {
                 println!("X.509 VERIFICATION  : SKIPPED (--inspect)");
             } else if let Some(err) = &rep.x509_error {
-                println!("X.509 VERIFICATION  : FAILED ({err})");
+                println!(
+                    "X.509 VERIFICATION  : FAILED ({})",
+                    escape_remote_text(err, false)
+                );
             }
         }
         CertMode::Mtc => {
@@ -1802,16 +2075,210 @@ mod tests {
     #[test]
     fn parse_http_200_body_handles_plain_chunked_and_errors() {
         let plain = b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 4\r\n\r\n\x00\x01\xff\xfe";
-        assert_eq!(parse_http_200_body(plain).unwrap(), vec![0x00, 0x01, 0xff, 0xfe]);
+        assert_eq!(
+            parse_http_200_body(plain, StreamEnd::Closed).unwrap(),
+            vec![0x00, 0x01, 0xff, 0xfe]
+        );
 
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
-        assert_eq!(parse_http_200_body(chunked).unwrap(), b"abcde");
+        assert_eq!(
+            parse_http_200_body(chunked, StreamEnd::Closed).unwrap(),
+            b"abcde"
+        );
 
         let redirect = b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n";
-        assert!(parse_http_200_body(redirect).is_err());
+        assert!(parse_http_200_body(redirect, StreamEnd::Closed).is_err());
 
         let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope";
-        assert!(parse_http_200_body(not_found).is_err());
+        assert!(parse_http_200_body(not_found, StreamEnd::Closed).is_err());
+    }
+
+    #[test]
+    fn decode_hex_rejects_text_that_is_not_ascii_hex() {
+        assert_eq!(decode_hex("aé1"), None);
+        assert_eq!(decode_hex("12g4"), None);
+        assert_eq!(decode_hex("+f"), None);
+        assert_eq!(decode_hex("0x81:fd 59"), Some(vec![0x81, 0xfd, 0x59]));
+        let err = parse_anchors_txt("log_id = aé1\ncosigner_id = 32473.1\n")
+            .err()
+            .expect("a log_id that is not hex is an error");
+        assert!(err.contains("'a\\u{e9}1'"), "{err}");
+    }
+
+    #[test]
+    fn remote_text_is_escaped_before_it_is_printed() {
+        let text = "a\u{1b}[31mb\rc\u{9b}d\\e\nf";
+        assert_eq!(
+            escape_remote_text(text, true),
+            "a\\u{1b}[31mb\\u{d}c\\u{9b}d\\\\e\nf"
+        );
+        assert_eq!(
+            escape_remote_text(text, false),
+            "a\\u{1b}[31mb\\u{d}c\\u{9b}d\\\\e\\u{a}f"
+        );
+        assert_eq!(escape_remote_text("a\r\nb", true), "a\nb");
+        assert_eq!(escape_remote_text("a\rb", true), "a\\u{d}b");
+        assert_eq!(escape_remote_text("a\r\nb", false), "a\\u{d}\\u{a}b");
+        let err = parse_http_200_body(b"HTTP/1.1 404 \x1b[2J\r\n\r\n", StreamEnd::Closed)
+            .expect_err("a status other than 200 is an error");
+        assert_eq!(
+            err,
+            "unexpected HTTP status 'HTTP/1.1 404 \\u{1b}[2J' (expected 200 OK)"
+        );
+    }
+
+    #[test]
+    fn incomplete_responses_are_errors() {
+        let no_header_end = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n";
+        assert!(check_http_response_complete(no_header_end, StreamEnd::Closed).is_err());
+
+        let short_body = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
+        assert_eq!(
+            check_http_response_complete(short_body, StreamEnd::Closed),
+            Err(
+                "incomplete HTTP response: the body has 5 of the 10 bytes given by Content-Length"
+                    .to_string()
+            )
+        );
+
+        let no_last_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n";
+        let err = check_http_response_complete(no_last_chunk, StreamEnd::Closed)
+            .expect_err("a chunked body without its terminating chunk");
+        assert!(
+            err.starts_with(
+                "incomplete HTTP response: the chunked body has no terminating chunk ("
+            ),
+            "{err}"
+        );
+
+        let unframed = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody";
+        assert_eq!(
+            check_http_response_complete(unframed, StreamEnd::UnexpectedEof),
+            Err(UNFRAMED_RESPONSE_WITHOUT_CLOSE.to_string())
+        );
+        assert_eq!(
+            parse_http_200_body(unframed, StreamEnd::UnexpectedEof),
+            Err(UNFRAMED_RESPONSE_WITHOUT_CLOSE.to_string())
+        );
+
+        let hints_then_short_body =
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
+        assert_eq!(
+            check_http_response_complete(hints_then_short_body, StreamEnd::Closed),
+            Err(
+                "incomplete HTTP response: the body has 5 of the 10 bytes given by Content-Length"
+                    .to_string()
+            )
+        );
+
+        let only_hints = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        assert_eq!(
+            check_http_response_complete(only_hints, StreamEnd::Closed),
+            Err("incomplete HTTP response: the stream ends after an interim 1xx response, without a final response".to_string())
+        );
+    }
+
+    #[test]
+    fn complete_responses_are_accepted() {
+        let with_length = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
+        assert_eq!(
+            check_http_response_complete(with_length, StreamEnd::UnexpectedEof),
+            Ok(())
+        );
+
+        let chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n";
+        assert_eq!(
+            check_http_response_complete(chunked, StreamEnd::UnexpectedEof),
+            Ok(())
+        );
+
+        let unframed = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody";
+        assert_eq!(
+            check_http_response_complete(unframed, StreamEnd::Closed),
+            Ok(())
+        );
+        assert_eq!(
+            parse_http_200_body(unframed, StreamEnd::Closed),
+            Ok(b"body".to_vec())
+        );
+
+        let no_content = b"HTTP/1.1 204 No Content\r\n\r\n";
+        assert_eq!(
+            check_http_response_complete(no_content, StreamEnd::UnexpectedEof),
+            Ok(())
+        );
+
+        let hints_then_complete =
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
+        assert_eq!(
+            check_http_response_complete(hints_then_complete, StreamEnd::Closed),
+            Ok(())
+        );
+    }
+
+    /// A DER `Name` with one commonName attribute of `cn`.
+    fn subject_with_cn(cn: &str) -> Vec<u8> {
+        let oid_cn = der::tlv(0x06, &[0x55, 0x04, 0x03]);
+        let value = der::tlv(0x0c, cn.as_bytes());
+        let attribute = der::tlv(0x30, &[oid_cn, value].concat());
+        der::tlv(0x30, &der::tlv(0x31, &attribute))
+    }
+
+    #[test]
+    fn mtc_name_check_compares_the_subject_cn_with_the_server_name() {
+        let subject = subject_with_cn("Example.TEST");
+        assert_eq!(check_mtc_server_name(&subject, "example.test"), Ok(()));
+
+        assert_eq!(
+            check_mtc_server_name(&subject_with_cn("other.test"), "example.test"),
+            Err("MTC name check failed: certificate subject CN 'other.test' does not match the server name 'example.test'".to_string())
+        );
+
+        let empty_name = der::tlv(0x30, &[]);
+        assert!(check_mtc_server_name(&empty_name, "example.test").is_err());
+    }
+
+    #[test]
+    fn mtc_validity_check_accepts_only_times_inside_the_window() {
+        // 2026-01-01T00:00:00Z as UTCTime and 2027-01-01T00:00:00Z as GeneralizedTime.
+        let not_before = 1_767_225_600;
+        let not_after = 1_798_761_600;
+        let validity = der::tlv(
+            0x30,
+            &[
+                der::tlv(0x17, b"260101000000Z"),
+                der::tlv(0x18, b"20270101000000Z"),
+            ]
+            .concat(),
+        );
+        assert!(check_mtc_validity(&validity, not_before - 1).is_err());
+        assert_eq!(check_mtc_validity(&validity, not_before), Ok(()));
+        assert_eq!(check_mtc_validity(&validity, not_before + 86_400), Ok(()));
+        assert_eq!(check_mtc_validity(&validity, not_after), Ok(()));
+        assert_eq!(
+            check_mtc_validity(&validity, not_after + 1),
+            Err(format!(
+                "MTC validity check failed: current time {} (unix seconds) is outside the certificate validity [{not_before}, {not_after}]",
+                not_after + 1
+            ))
+        );
+
+        let unparsable = der::tlv(
+            0x30,
+            &[
+                der::tlv(0x17, b"2601010000x0Z"),
+                der::tlv(0x18, b"20270101000000Z"),
+            ]
+            .concat(),
+        );
+        assert_eq!(
+            check_mtc_validity(&unparsable, not_before + 86_400),
+            Err(
+                "MTC validity check failed: the certificate validity field cannot be parsed"
+                    .to_string()
+            )
+        );
     }
 
     #[test]
@@ -2066,14 +2533,25 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
             "{err}"
         );
 
-        // Any other read error after the first data still ends the response.
+        // Any other read error after the first data is an error too.
         let mut reader = DataThenError {
             data: Some(b"HTTP/1.1".to_vec()),
             error: Some(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
         };
+        let err = read_bounded(&mut reader, 1024, deadline).expect_err("connection reset");
+        assert!(err.starts_with("TLS read failed: "), "{err}");
+    }
+
+    #[test]
+    fn read_bounded_reports_an_unexpected_eof_after_partial_data() {
+        let deadline = RequestDeadline::start(Duration::from_secs(10)).expect("deadline");
+        let mut reader = DataThenError {
+            data: Some(b"HTTP/1.1".to_vec()),
+            error: Some(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        };
         assert_eq!(
-            read_bounded(&mut reader, 1024, deadline).expect("partial response"),
-            b"HTTP/1.1"
+            read_bounded(&mut reader, 1024, deadline),
+            Ok((b"HTTP/1.1".to_vec(), StreamEnd::UnexpectedEof))
         );
     }
 }
