@@ -176,17 +176,20 @@ pub fn validity_times(validity_content: &[u8]) -> Option<(u64, u64)> {
     Some((time_to_unix(t1, c1)?, time_to_unix(t2, c2)?))
 }
 
+/// UTCTime (`YYMMDDHHMMSSZ`) or GeneralizedTime (`YYYYMMDDHHMMSSZ`) as unix seconds. The
+/// digits are checked to be ASCII digits before they are sliced and parsed.
 fn time_to_unix(tag: u8, s: &[u8]) -> Option<u64> {
     let s = std::str::from_utf8(s).ok()?;
+    let all_digits = |digits: &[u8]| digits.iter().all(u8::is_ascii_digit);
     let (y, rest) = match tag {
-        0x17 if s.len() >= 13 && s.as_bytes()[12] == b'Z' => {
+        0x17 if s.len() == 13 && s.as_bytes()[12] == b'Z' && all_digits(&s.as_bytes()[..12]) => {
             let yy: u32 = s[..2].parse().ok()?;
             (
                 (if yy < 50 { 2000 + yy } else { 1900 + yy }) as i64,
                 &s[2..12],
             )
         }
-        0x18 if s.len() >= 15 && s.as_bytes()[14] == b'Z' => {
+        0x18 if s.len() == 15 && s.as_bytes()[14] == b'Z' && all_digits(&s.as_bytes()[..14]) => {
             (s[..4].parse::<i64>().ok()?, &s[4..14])
         }
         _ => return None,
@@ -244,4 +247,18 @@ pub fn cert_cn_and_validity(cert_der: &[u8]) -> Option<(String, u64, u64)> {
     }
     let cn = extract_cn(scontent)?;
     Some((cn, nb, na))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_field_with_a_non_digit_is_rejected() {
+        assert_eq!(time_to_unix(0x17, b"260101000000Z"), Some(1767225600));
+        // 13 bytes: the `é` takes two bytes, so position 2 is inside a character.
+        assert_eq!(time_to_unix(0x17, "2é010100000Z".as_bytes()), None);
+        assert_eq!(time_to_unix(0x17, b"26010100000aZ"), None);
+        assert_eq!(time_to_unix(0x18, "20é0101000000Z".as_bytes()), None);
+    }
 }

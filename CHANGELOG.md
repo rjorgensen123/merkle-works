@@ -67,6 +67,11 @@ semantic versioning.
   it rejected `0x80` at every position, so valid IDs such as `16384` (`81 80 00`) and
   `32768.1` (`82 80 00 01`) were refused by `from_binary` and `from_oid_dotted`, and an
   `MTCProof` carrying such a cosigner ID was rejected as `MtcError::Malformed`.
+- `test-httpserver`: the validity-time parser in `derx.rs` accepts a UTCTime only as 12
+  ASCII digits and a `Z`, and a GeneralizedTime only as 14 ASCII digits and a `Z`, and
+  rejects any other field as one it cannot parse. Before, a time field holding a
+  multi-byte character made it panic on a slice inside a character, and bytes after the
+  `Z` were ignored.
 
 ### Notes
 
