@@ -1,0 +1,50 @@
+# GitHub Actions: the test-httpserver demo (server + client).
+#
+# Runs only when test-httpserver/** changes. The demo crate is not published; CI builds
+# and tests it against the crate at the repository root.
+name: Test HTTP server
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "test-httpserver/**"
+      - "src/**"
+      - "Cargo.toml"
+      - ".github/workflows/test-httpserver.yml"
+      - ".gitea/workflows/test-httpserver.yml"
+  pull_request:
+    paths:
+      - "test-httpserver/**"
+      - "src/**"
+      - "Cargo.toml"
+      - ".github/workflows/test-httpserver.yml"
+      - ".gitea/workflows/test-httpserver.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test-httpserver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: rust:1-trixie
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Use the Rust the code asks for
+        run: |
+          RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$RUST" ] || RUST=stable
+          rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST"
+
+      - name: Clippy (report only)
+        run: cd test-httpserver && cargo clippy --all-targets --locked
+
+      - name: Test
+        run: cd test-httpserver && cargo test --locked --all-targets

@@ -1,0 +1,53 @@
+# Gitea Actions: the test-httpserver demo (server + client).
+#
+# Runs only when test-httpserver/** changes. The demo crate is not published; CI builds
+# and tests it against the crate at the repository root.
+name: Test HTTP server
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "test-httpserver/**"
+      - "src/**"
+      - "Cargo.toml"
+      - ".github/workflows/test-httpserver.yml"
+      - ".gitea/workflows/test-httpserver.yml"
+  pull_request:
+    paths:
+      - "test-httpserver/**"
+      - "src/**"
+      - "Cargo.toml"
+      - ".github/workflows/test-httpserver.yml"
+      - ".gitea/workflows/test-httpserver.yml"
+
+# PRECONDITION: a Gitea Actions runner must be registered.
+jobs:
+  test-httpserver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: rust:1-trixie
+    steps:
+      - name: Checkout (no third-party action)
+        run: |
+          git config --global --add safe.directory '*'
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH=$(printf '%s' "x-access-token:${{ github.token }}" | base64 -w0)
+          git -c http.extraheader="Authorization: basic ${AUTH}" \
+              fetch -q --depth 1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Use the Rust the code asks for
+        run: |
+          RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$RUST" ] || RUST=stable
+          rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST"
+
+      - name: Clippy (report only)
+        run: cd test-httpserver && cargo clippy --all-targets --locked
+
+      - name: Test
+        run: cd test-httpserver && cargo test --locked --all-targets
