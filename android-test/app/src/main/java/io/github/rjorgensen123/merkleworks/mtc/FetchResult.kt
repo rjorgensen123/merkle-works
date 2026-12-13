@@ -13,9 +13,24 @@ data class EngineInfo(
     val version: String,
     val draft: String,
     val oid: String,
-    val defaultLogId: String,
-    val defaultCosignerId: String,
-    val defaultQuorum: Int,
+    val bootstrapAnchorsPath: String,
+    val bootstrapCosignerKeyPath: String,
+)
+
+data class BootstrappedAnchors(
+    val origin: String,
+    val logId: String,
+    val cosignerId: String,
+    val quorum: Int,
+    val cosignerKeyHex: String,
+    val cosignerKeySha256: String,
+)
+
+data class BootstrapResult(
+    val ok: Boolean,
+    val anchors: BootstrappedAnchors? = null,
+    val elapsedMs: Long = 0L,
+    val error: String? = null,
 )
 
 data class CosignatureInfo(
@@ -67,6 +82,7 @@ data class FetchResult(
     val inspectOnly: Boolean = false,
     val anchorsDesc: String? = null,
     val verifiedCosigners: Int = 0,
+    val bootstrappedAnchors: BootstrappedAnchors? = null,
     val mtc: MtcDetails? = null,
     val x509: X509Details? = null,
     val statusLine: String? = null,

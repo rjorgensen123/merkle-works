@@ -50,6 +50,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -69,14 +70,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val anchorCache = AnchorCache(applicationContext)
         val engineInfo = runCatching { MtcNative.engineInfo() }.getOrElse {
             EngineInfo(
                 version = BuildConfig.VERSION_NAME,
                 draft = "draft-ietf-plants-merkle-tree-certs-09",
                 oid = "1.3.6.1.5.5.7.6.67",
-                defaultLogId = "32473.100.0.1",
-                defaultCosignerId = "32473.1",
-                defaultQuorum = 1,
+                bootstrapAnchorsPath = "/test-pki/anchors.txt",
+                bootstrapCosignerKeyPath = "/test-pki/cosigner-pub.der",
             )
         }
 
@@ -84,6 +85,7 @@ class MainActivity : ComponentActivity() {
             MtcTestTheme {
                 MtcTestScreen(
                     engineInfo = engineInfo,
+                    anchorCache = anchorCache,
                     runAsync = { task, onDone ->
                         ioExecutor.execute {
                             val result = runCatching(task).getOrElse { err ->
@@ -91,6 +93,17 @@ class MainActivity : ComponentActivity() {
                                     ok = false,
                                     mode = FetchMode.MTC,
                                     elapsedMs = 0L,
+                                    error = "${err.javaClass.simpleName}: ${err.message}",
+                                )
+                            }
+                            mainHandler.post { onDone(result) }
+                        }
+                    },
+                    runBootstrapAsync = { task, onDone ->
+                        ioExecutor.execute {
+                            val result = runCatching(task).getOrElse { err ->
+                                BootstrapResult(
+                                    ok = false,
                                     error = "${err.javaClass.simpleName}: ${err.message}",
                                 )
                             }
@@ -118,10 +131,12 @@ private fun MtcTestTheme(content: @Composable () -> Unit) {
 @Composable
 private fun MtcTestScreen(
     engineInfo: EngineInfo,
+    anchorCache: AnchorCache,
     runAsync: (() -> FetchResult, (FetchResult) -> Unit) -> Unit,
+    runBootstrapAsync: (() -> BootstrapResult, (BootstrapResult) -> Unit) -> Unit,
 ) {
     var mode by remember { mutableStateOf(FetchMode.MTC) }
-    var url by remember { mutableStateOf("https://mtc.test:18443/") }
+    var url by remember { mutableStateOf(anchorCache.loadLastUrl("https://mtc.test:18443/")) }
     var sni by remember { mutableStateOf("") }
     var logId by remember { mutableStateOf("") }
     var cosignerId by remember { mutableStateOf("") }
@@ -129,7 +144,15 @@ private fun MtcTestScreen(
     var inspectOnly by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var bootstrapStatus by remember { mutableStateOf<String?>(null) }
+    var bootstrapError by remember { mutableStateOf<String?>(null) }
+    var cacheVersion by remember { mutableIntStateOf(0) }
     var result by remember { mutableStateOf<FetchResult?>(null) }
+
+    val currentOrigin = remember(url) { AnchorCache.extractOrigin(url) }
+    val cachedAnchors = remember(currentOrigin, cacheVersion) {
+        currentOrigin?.let { anchorCache.get(it) }
+    }
 
     Scaffold(
         topBar = {
@@ -182,7 +205,7 @@ private fun MtcTestScreen(
 
             Text(
                 text = if (mode == FetchMode.MTC) {
-                    "Verifiserer Merkle Tree Certificate (RFC 9162 + ML-DSA-65 cosignaturer) med innebygd Rust-klient."
+                    "Henter offentlige trust anchors fra /test-pki/anchors.txt og /test-pki/cosigner-pub.der ved første oppkobling, og verifiserer serverens MTC (RFC 9162 + ML-DSA-65)."
                 } else {
                     "Verifiserer vanlig X.509-sertifikatkjede mot Androids system-CA-er (HttpsURLConnection)."
                 },
@@ -192,9 +215,13 @@ private fun MtcTestScreen(
 
             OutlinedTextField(
                 value = url,
-                onValueChange = { url = it },
+                onValueChange = {
+                    url = it
+                    bootstrapStatus = null
+                    bootstrapError = null
+                },
                 label = { Text("URL / fil som skal hentes") },
-                placeholder = { Text("https://host:port/path") },
+                placeholder = { Text("https://server:port/") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                 modifier = Modifier.fillMaxWidth(),
@@ -211,26 +238,128 @@ private fun MtcTestScreen(
                 presets.forEach { (label, presetUrl) ->
                     FilterChip(
                         selected = url.trim() == presetUrl,
-                        onClick = { url = presetUrl },
+                        onClick = {
+                            url = presetUrl
+                            bootstrapStatus = null
+                            bootstrapError = null
+                        },
                         label = { Text(label) },
                     )
                 }
             }
 
             if (mode == FetchMode.MTC) {
-                Row(
+                // Trust Anchor Bootstrap Card
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ),
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Standard anchor: log ${engineInfo.defaultLogId}, cosigner ${engineInfo.defaultCosignerId}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = { showAdvanced = !showAdvanced }) {
-                        Text(if (showAdvanced) "Skjul avansert" else "Avansert")
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Trust Anchors (HTTPS bootstrap)",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            TextButton(onClick = { showAdvanced = !showAdvanced }) {
+                                Text(if (showAdvanced) "Skjul avansert" else "Avansert")
+                            }
+                        }
+
+                        if (cachedAnchors != null) {
+                            Text(
+                                text = "Lastet fra ${cachedAnchors.origin}/test-pki/",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "log=${cachedAnchors.logId} · cosigner=${cachedAnchors.cosignerId} · quorum=${cachedAnchors.quorum}\nkey SHA-256: ${cachedAnchors.cosignerKeySha256.take(24)}…",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            Text(
+                                text = if (currentOrigin != null) {
+                                    "Ingen anchors lagret for $currentOrigin enda. Henter kun ${engineInfo.bootstrapAnchorsPath} og ${engineInfo.bootstrapCosignerKeyPath} ved første oppkobling."
+                                } else {
+                                    "Skriv inn en gyldig https://<server>:<port>-adresse for å hente trust anchors."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        bootstrapStatus?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        bootstrapError?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    loading = true
+                                    bootstrapStatus = null
+                                    bootstrapError = null
+                                    val targetUrl = url
+                                    val sniVal = sni
+                                    anchorCache.saveLastUrl(targetUrl)
+                                    runBootstrapAsync(
+                                        { MtcNative.bootstrap(url = targetUrl, sni = sniVal) },
+                                        { bres ->
+                                            loading = false
+                                            if (bres.ok && bres.anchors != null) {
+                                                anchorCache.save(bres.anchors)
+                                                cacheVersion++
+                                                bootstrapStatus =
+                                                    "Hentet anchors fra ${bres.anchors.origin}/test-pki/ (${bres.elapsedMs} ms)"
+                                            } else {
+                                                bootstrapError = bres.error ?: "Kunne ikke hente anchors"
+                                            }
+                                        },
+                                    )
+                                },
+                                enabled = !loading && currentOrigin != null,
+                            ) {
+                                Text(if (cachedAnchors != null) "Hent anchors på nytt" else "Hent anchors nå")
+                            }
+
+                            if (cachedAnchors != null && currentOrigin != null) {
+                                TextButton(
+                                    onClick = {
+                                        anchorCache.remove(currentOrigin)
+                                        cacheVersion++
+                                        bootstrapStatus = "Fjernet lagrede anchors for $currentOrigin"
+                                        bootstrapError = null
+                                    },
+                                    enabled = !loading,
+                                ) {
+                                    Text("Tøm")
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -271,21 +400,21 @@ private fun MtcTestScreen(
                             OutlinedTextField(
                                 value = logId,
                                 onValueChange = { logId = it },
-                                label = { Text("Log ID override (standard: ${engineInfo.defaultLogId})") },
+                                label = { Text("Log ID override (valgfritt)") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             OutlinedTextField(
                                 value = cosignerId,
                                 onValueChange = { cosignerId = it },
-                                label = { Text("Cosigner ID override (standard: ${engineInfo.defaultCosignerId})") },
+                                label = { Text("Cosigner ID override (valgfritt)") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                             OutlinedTextField(
                                 value = quorum,
                                 onValueChange = { quorum = it },
-                                label = { Text("Quorum override (standard: ${engineInfo.defaultQuorum})") },
+                                label = { Text("Quorum override (standard fra anchors.txt)") },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 modifier = Modifier.fillMaxWidth(),
@@ -302,6 +431,8 @@ private fun MtcTestScreen(
                 Button(
                     onClick = {
                         loading = true
+                        bootstrapStatus = null
+                        bootstrapError = null
                         val activeMode = mode
                         val targetUrl = url
                         val sniVal = sni
@@ -309,15 +440,18 @@ private fun MtcTestScreen(
                         val cosignerIdVal = cosignerId
                         val quorumVal = quorum
                         val inspectVal = inspectOnly
+                        val anchorsSnapshot = cachedAnchors
+                        anchorCache.saveLastUrl(targetUrl)
                         runAsync(
                             {
                                 if (activeMode == FetchMode.MTC) {
                                     MtcNative.fetch(
                                         url = targetUrl,
                                         sni = sniVal,
-                                        logId = logIdVal,
-                                        cosignerId = cosignerIdVal,
-                                        quorum = quorumVal,
+                                        cachedAnchors = anchorsSnapshot,
+                                        logIdOverride = logIdVal,
+                                        cosignerIdOverride = cosignerIdVal,
+                                        quorumOverride = quorumVal,
                                         inspectOnly = inspectVal,
                                     )
                                 } else {
@@ -325,6 +459,12 @@ private fun MtcTestScreen(
                                 }
                             },
                             { res ->
+                                res.bootstrappedAnchors?.let { fresh ->
+                                    anchorCache.save(fresh)
+                                    cacheVersion++
+                                    bootstrapStatus =
+                                        "Bootstrappet anchors fra ${fresh.origin}/test-pki/ før verifisering"
+                                }
                                 result = res
                                 loading = false
                             },
