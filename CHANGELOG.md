@@ -66,6 +66,11 @@ semantic versioning.
   (`${{ github.workflow }}-${{ github.ref }}`) with `cancel-in-progress: true`, so a
   new push cancels the previous run of that workflow instead of queueing another
   parallel one.
+- `test-httpserver`: all demo file paths (`demo-pki.bin`, `test-pki/`) are anchored to the
+  crate's own directory via `CARGO_MANIFEST_DIR`, so the tools work from any working
+  directory — e.g. `cargo run --release --manifest-path test-httpserver/Cargo.toml -- server`
+  from the repository root (the crate is a library, so plain `cargo run` there has no bin
+  target; the README shows the exact command).
 
 ### Notes
 

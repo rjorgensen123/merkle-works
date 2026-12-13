@@ -13,11 +13,12 @@ mod server;
 /// sibling merkle-works repo's test-pki/.
 fn issue_cmd() -> Result<(), Box<dyn std::error::Error>> {
     let pki = mtc::issue();
-    mtc::save(&pki, mtc::PKI_FILE)?;
-    mtc::write_public(&pki, "../test-pki")?;
+    mtc::save(&pki, &mtc::pki_file())?;
+    mtc::write_public(&pki, &mtc::test_pki_dir())?;
     println!(
-        "issued demo PKI: {} (full) + ../test-pki/ (public)",
-        mtc::PKI_FILE
+        "issued demo PKI: {} (full) + {}/ (public)",
+        mtc::pki_file(),
+        mtc::test_pki_dir()
     );
     Ok(())
 }

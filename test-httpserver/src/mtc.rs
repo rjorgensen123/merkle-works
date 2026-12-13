@@ -35,6 +35,17 @@ pub struct DemoPki {
 /// Binary: u32-LE lengths + bytes for cert, leaf key, cosigner pub key, log ID, cosigner ID.
 pub const PKI_FILE: &str = "demo-pki.bin";
 
+/// Absolute path of the demo PKI file, anchored to this crate's directory (not the CWD),
+/// so `cargo run --manifest-path test-httpserver/Cargo.toml -- server` works from anywhere.
+pub fn pki_file() -> String {
+    format!("{}/{PKI_FILE}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Absolute path of the repository's public `test-pki/` directory.
+pub fn test_pki_dir() -> String {
+    format!("{}/../test-pki", env!("CARGO_MANIFEST_DIR"))
+}
+
 pub fn save(pki: &DemoPki, path: &str) -> std::io::Result<()> {
     let mut out = Vec::new();
     let put = |out: &mut Vec<u8>, b: &[u8]| {

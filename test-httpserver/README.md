@@ -28,10 +28,22 @@ the client reads the same file, so both sides share one PKI. Delete the file to 
 (currently `"mtc.test"`) to your domain, e.g. `"example.com"`. Port is `BIND_ADDR` at the
 top of `src/server.rs`. Then:
 
+From the repository root (the crate is not a workspace member, hence `--manifest-path`):
+
 ```sh
-cargo run -- server   # terminal 1
-cargo run -- client   # terminal 2
+cargo run --release --manifest-path test-httpserver/Cargo.toml -- server   # terminal 1
+cargo run --release --manifest-path test-httpserver/Cargo.toml -- client   # terminal 2
 ```
+
+or from inside `test-httpserver/`:
+
+```sh
+cargo run --release -- server   # terminal 1
+cargo run --release -- client   # terminal 2
+```
+
+All file paths (`demo-pki.bin`, `../test-pki/`) are anchored to this crate's directory,
+so both forms work from any working directory.
 
 The server also publishes the public trust anchors, so clients (Android, Windows, Linux)
 can bootstrap without a local copy:

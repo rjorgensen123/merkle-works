@@ -30,22 +30,22 @@ fn serve_test_pki(name: &str) -> Option<(&'static str, Vec<u8>)> {
     if name.contains('/') || name.contains("..") {
         return None;
     }
-    let bytes = std::fs::read(format!("../test-pki/{file}")).ok()?;
+    let bytes = std::fs::read(format!("{}/{file}", crate::mtc::test_pki_dir())).ok()?;
     Some((ctype, bytes))
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Share one PKI with the client through the demo-pki.bin file: reuse it if a previous
     // server run wrote it, otherwise issue a fresh one and write it.
-    let pki = match mtc::load(mtc::PKI_FILE) {
+    let pki = match mtc::load(&mtc::pki_file()) {
         Ok(pki) => {
-            println!("reusing {} (trust anchors unchanged)", mtc::PKI_FILE);
+            println!("reusing {} (trust anchors unchanged)", mtc::pki_file());
             pki
         }
         Err(_) => {
             let pki = mtc::issue();
-            mtc::save(&pki, mtc::PKI_FILE)?;
-            println!("issued a fresh demo PKI into {}", mtc::PKI_FILE);
+            mtc::save(&pki, &mtc::pki_file())?;
+            println!("issued a fresh demo PKI into {}", mtc::pki_file());
             pki
         }
     };

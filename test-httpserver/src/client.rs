@@ -93,10 +93,10 @@ fn verify_handshake_sig(
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // The client trusts what the server wrote to the demo PKI file (run the server first).
-    let pki = mtc::load(mtc::PKI_FILE).map_err(|e| {
+    let pki = mtc::load(&mtc::pki_file()).map_err(|e| {
         format!(
-            "cannot read {}: {e} — run `test-httpserver server` first",
-            mtc::PKI_FILE
+            "cannot read {}: {e} — run the server first",
+            mtc::pki_file()
         )
     })?;
     let verifier = Arc::new(MtcVerifier {

@@ -66,7 +66,12 @@ the shipped public trust anchors — the same data external test clients fetch f
 repository.
 
 [`test-httpserver/`](test-httpserver/) holds the live demo — a tiny HTTPS server presenting a
-standalone MTC plus a minimal verifying client (`cargo run -- server` / `client` inside it).
+standalone MTC plus a minimal verifying client. From the repository root:
+
+```sh
+cargo run --release --manifest-path test-httpserver/Cargo.toml -- server   # terminal 1
+cargo run --release --manifest-path test-httpserver/Cargo.toml -- client   # terminal 2
+```
 
 [`DEVELOPMENT.md`](DEVELOPMENT.md) lists every gate.
 
