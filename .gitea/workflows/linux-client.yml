@@ -1,0 +1,56 @@
+# Gitea Actions: Linux client.
+#
+# Runs when linux-client/** changes, or when the crate it links (src/**, Cargo.toml)
+# changes. Clippy reports without -D warnings; the tests are the gate.
+# The same steps as .github/workflows/linux-client.yml, in the same rust:1-trixie container;
+# only the checkout differs.
+# PRECONDITION: a Gitea Actions runner must be registered.
+name: Linux client
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "linux-client/**"
+      - "src/**"
+      - "Cargo.toml"
+      - ".github/workflows/linux-client.yml"
+      - ".gitea/workflows/linux-client.yml"
+  pull_request:
+    paths:
+      - "linux-client/**"
+      - "src/**"
+      - "Cargo.toml"
+      - ".github/workflows/linux-client.yml"
+      - ".gitea/workflows/linux-client.yml"
+
+jobs:
+  linux-client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: rust:1-trixie
+    steps:
+      - name: Checkout (no third-party action)
+        run: |
+          git config --global --add safe.directory '*'
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH=$(printf '%s' "x-access-token:${{ github.token }}" | base64 -w0)
+          git -c http.extraheader="Authorization: basic ${AUTH}" \
+              fetch -q --depth 1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Use the Rust the code asks for
+        run: |
+          cd linux-client
+          RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$RUST" ] || RUST=stable
+          rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST"
+
+      - name: Clippy (report only)
+        run: cd linux-client && cargo clippy --all-targets --locked
+
+      - name: Test
+        run: cd linux-client && cargo test --locked --all-targets

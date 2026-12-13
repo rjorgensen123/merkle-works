@@ -1,6 +1,6 @@
 [package]
 name = "mtc-works"
-version = "0.1.3-rc1"
+version = "0.1.4-rc1"
 edition = "2024"
 # The crate follows the newest stable Rust it is built with and asks for it, with edition
 # 2024. CI installs exactly the version named here.
@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 description = "Release candidate, not ready for production. The Rust building block for Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs-09): tree proofs, MTCProof and cosignatures for TLS, with the cryptographic primitives from krypto."
 # The public repository.
 repository = "https://github.com/rjorgensen123/merkle-works"
-documentation = "https://docs.rs/merkle-works"
+documentation = "https://docs.rs/mtc-works"
 authors = ["Roger Jørgensen <rogerj@gmail.com>"]
 keywords = ["merkle", "mtc", "x509", "tls", "post-quantum"]
 categories = ["network-programming", "cryptography"]

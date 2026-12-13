@@ -12,6 +12,31 @@ semantic versioning.
 - The package is published on crates.io as **mtc-works** (library name stays `merkle_works`);
   the project and repository remain `merkle-works`.
 
+## [0.1.4-rc1] — 2026-12-13
+
+### Added
+
+- `linux-client/`: a Linux test client built on this crate itself (path dependency,
+  plus `krypto`), mirroring the windows-client's logic with three modes: `demo` (our own
+  `test-pki/` anchors — embedded, `--anchors-dir`, or bootstrapped over TLS from the
+  origin's allowlisted `/test-pki/` paths — then a verified connection checking the
+  standalone MTC, the subject CN against SNI, and the validity window), `mtc` (any internet
+  host: parses and shows the MTC proof and verifies cosignatures when the origin
+  publishes anchors, otherwise falls back to the X.509 chain view), and `x509` (plain
+  HTTPS verified against the system root store). New `linux-client.yml` CI workflow on
+  both GitHub and Gitea.
+
+### Fixed
+
+- The `documentation` link now points at docs.rs/mtc-works (the crates.io package name),
+  and the README/Usage dependency snippets use `mtc-works = "..."` (the library is still
+  imported as `merkle_works`); the old `merkle-works = "..."` package no longer exists on
+  crates.io.
+
+### Notes
+
+- Release candidate, not a production release.
+
 ## [0.1.3-rc1] — 2026-12-13
 
 ### Notes
