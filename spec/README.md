@@ -6,8 +6,8 @@ the code does what they say. They give the direction, the important lines, the f
 architecture, with the reasons; wire formats are exact, and elsewhere whoever writes the code
 chooses within the frame. They hold no code, and stand on this crate alone: a document points
 only to the others here, to the draft it implements (named with its exact revision), and to the
-sibling crates the crate builds on (`krypto`, `nettls`), which each names where they are
-relevant.
+sibling crates `krypto` (the crate builds on it) and `nettls` (the crate's tests use it; it
+is meant to build on the crate), which each names where they are relevant.
 
 ## Where to start
 

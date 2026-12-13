@@ -9,7 +9,7 @@ implementing `draft-ietf-plants-merkle-tree-certs-09`, part of
 - **Implements:** `draft-ietf-plants-merkle-tree-certs-09` standalone MTC parsing,
   RFC 9162 Merkle inclusion proof evaluation, and ML-DSA-65 cosignature verification
 - **Crypto & TLS:** Pure Rust (`sha2`, `ml-dsa`, `rustls`, `rustls-rustcrypto`,
-  `webpki-roots`). While the Linux library side builds on `krypto` and `nettls`, this
+  `webpki-roots`). While the Linux library side builds on `krypto`, this
   client uses pure-Rust crates so it builds and runs natively on Windows without POSIX
   APIs or a C/MSVC toolchain
 - **Repository:** [https://github.com/rjorgensen123/merkle-works](https://github.com/rjorgensen123/merkle-works)

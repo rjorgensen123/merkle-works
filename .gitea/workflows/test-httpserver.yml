@@ -1,6 +1,6 @@
 # Gitea Actions: the test-httpserver demo (server + client).
 #
-# Runs only when test-httpserver/** changes. The demo crate is not published; CI builds
+# Runs only when test-httpserver/**, src/**, Cargo.toml or this workflow on either CI system changes. The demo crate is not published; CI builds
 # and tests it against the crate at the repository root.
 name: Test HTTP server
 

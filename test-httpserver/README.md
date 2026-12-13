@@ -1,6 +1,6 @@
 # test-httpserver
 
-Test tools for the [`merkle-works`](../merkle-works) crate: a tiny HTTPS server that presents
+Test tools for the [`merkle-works`](..) crate: a tiny HTTPS server that presents
 a standalone Merkle Tree Certificate (MTC) and a minimal client that verifies it with
 `merkle-works` — the whole loop, no browser needed.
 
@@ -57,7 +57,7 @@ GET /test-pki/mtc.der             # sample standalone MTC
 Expected client output:
 
 ```text
-MTC verified: serial=281474976710656 log_number=1 index=0 (cosigner quorum met)
+MTC verified: serial=281474976710656 log_number=1 index=0 name=mtc.test (cosigner quorum met, in validity window)
 TLS handshake done; server certificate is a verified MTC
 --- response ---
 HTTP/1.1 200 OK ...

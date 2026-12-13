@@ -10,7 +10,7 @@ mod mtc;
 mod server;
 
 /// Re-issue the demo PKI: full (incl. private keys) into demo-pki.bin, public half into the
-/// sibling merkle-works repo's test-pki/.
+/// repository's test-pki/.
 fn issue_cmd() -> Result<(), Box<dyn std::error::Error>> {
     let pki = mtc::issue();
     mtc::save(&pki, &mtc::pki_file())?;

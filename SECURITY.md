@@ -73,11 +73,10 @@ unless you ask not to be.
 
 What is in scope here is what this crate does:
 
-- how the TLS channel is set up and pinned, through `nettls`
-- how the Merkle tree over the served content is built, and how inclusion proofs are
+- how the Merkle tree over the entries of the issuance log is built, and how inclusion proofs are
   made and verified
 - how secrets are taken, held and dropped, through `krypto`
-- what errors and log events carry: never key material, never unverified content
+- what errors carry: never key material, never unverified content
 
 **A flaw in a dependency is not this crate's to fix either** — report it to that
 project. **But say that it exists.** This crate is exposed to it, and that is worth

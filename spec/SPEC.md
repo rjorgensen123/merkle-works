@@ -128,5 +128,6 @@ Rules that bind any implementation:
   TCP/TLS and verifies the MTC through this crate. Plus the WG test vectors (MTC §10) for the
   tree and proof machinery. No live CA, no external network.
 - Larger separate test projects (e.g. browser interop against a running server, MTC §9) live
-  outside this repository, in their own projects. The built-in client in `tests/` exists
-  because today only Chrome speaks MTC.
+  in this repository, each its own crate or project: `test-httpserver/`, `linux-client/`,
+  `windows-client/` and `android-test/`. The built-in client in `tests/` exists because
+  today only Chrome speaks MTC.

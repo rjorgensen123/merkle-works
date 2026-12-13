@@ -26,7 +26,7 @@ let v = verify_standalone_mtc(&cert, &anchors)?; // v.log_number == 1, v.index =
 
 `tests/testpki.rs` in this crate does exactly that against these files.
 
-The live demo server in the sibling checkout serves a certificate from the same PKI; its
+The live demo server, `test-httpserver/` in this repository, serves a certificate from the same PKI; its
 private key stays on the server and is never committed.
 
 This code and its documentation were written by Mistral Vibe (AI) guided by Roger Jørgensen.

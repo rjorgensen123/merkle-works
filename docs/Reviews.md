@@ -34,7 +34,7 @@ the entry says so.
     (`UntrustedCosigner` when none), relying-party duties (validity window, name binding)
     documented and enforced in the demo verifiers.
   - API hygiene: dead error variants removed, `InvalidConfig`/`SigningFailed` added,
-    `CosignedSubtree::encode` returns `Result`, `MerkleTree::covering_subtrees` added,
+    `CosignedSubtree::encode` returns `Result`, `covering_subtrees` added,
     `ParsedMtc` non-exhaustive.
   - Demos/CI: no panic on a truncated `demo-pki.bin`, TLS 1.2 signature path fixed,
     16 KiB request-header cap, `test-pki/**` in CI paths, `cancel-in-progress` concurrency

@@ -107,7 +107,7 @@ semantic versioning.
   - `cosign`: `CosignedSubtree::encode` returns `Result` and rejects empty or >255-byte
     cosigner names; signing failures map to `MtcError::SigningFailed`.
   - `proof`: inclusion-proof decode uses the minimal fixed length (17 bytes), rejects
-    `end <= start`, and maps unknown cosigner IDs to `Malformed`.
+    `end <= start`, and maps invalid cosigner IDs to `Malformed`.
   - `cert`: `oid_dotted` no longer panics on an empty OID (base-128 first sub-identifier);
     INTEGERs longer than 8 bytes and non-minimal leading zeros are rejected; `build`
     rejects `log_number == 0` and out-of-subtree indices; `verify` rejects `log_number == 0`
@@ -117,7 +117,7 @@ semantic versioning.
     when no trusted cosigner signed (draft §7.2 step 12).
   - New errors: `MtcError::InvalidConfig`, `MtcError::SigningFailed`; removed the dead
     `UnsupportedAlgorithm` variant.
-- `MerkleTree::covering_subtrees(start, end)` returns the (at most two) subtrees covering
+- `covering_subtrees(start, end)` returns the (at most two) subtrees covering
   a range; `MerkleTree` implements `Default` again.
 - Docs no longer claim `x509-parser` — DER/X.509 parsing is the crate's own strict reader
   (`src/der.rs`); `docs/Usage.md` notes that the relying party must check the validity

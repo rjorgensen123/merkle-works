@@ -137,7 +137,7 @@ Existing implementations, and how merkle-works differs from each:
 
 Conclusion: not wasted work, provided the crate stays what it is scoped as in SPEC.md — the
 `nettls`-consumable MTC building block on `krypto`, pinned to the current WG revision, with an
-issuance side for our own test CA, tested against the WG test vectors. The overlap to watch is
+issuance side for our own test CA, and with tests that include the WG test vectors. The overlap to watch is
 upstream rustls/webpki verification; the overlap to ignore is the unaudited plants-06/07
 crates.
 

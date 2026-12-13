@@ -2,7 +2,7 @@
 //! Third-party guard.
 //!
 //! `THIRD_PARTY_LICENSES.md` lists every package in `Cargo.lock` other than
-//! `merkle-works` itself, each with the license it declares. A dependency added
+//! `mtc-works`, this crate's own package, each with the license it declares. A dependency added
 //! without a row, a row left behind for a dependency that is gone, a row
 //! without a license and a crate listed twice all fail here. The published
 //! crate carries both files, so nothing here is skipped.
@@ -47,7 +47,7 @@ fn rows(title: &str) -> Vec<Vec<String>> {
     rows
 }
 
-/// Every package name in `Cargo.lock`, `merkle-works` itself excluded.
+/// Every package name in `Cargo.lock`, this crate's own package (`mtc-works`) excluded.
 fn lock_packages() -> BTreeSet<String> {
     let names: BTreeSet<String> = read("Cargo.lock")
         .lines()

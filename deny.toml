@@ -34,8 +34,8 @@ multiple-versions = "warn"
 # A wildcard version requirement (`*`) is refused: every dependency names its version.
 wildcards = "deny"
 # The provider fence: nettls deliberately picks the aws-lc-rs provider (post-quantum
-# hybrid key exchange), and this crate builds on nettls, so aws-lc-rs is the one provider
-# in the tree. ring must never arrive through the back door — two providers and rustls
+# hybrid key exchange), and this crate's tests use nettls as a dev-dependency, so aws-lc-rs
+# is the one provider in the tree. ring must never arrive through the back door — two providers and rustls
 # fail-closes the first time a TLS config is built without an explicit provider. The `rsa`
 # crate is banned as well. This turns a regression into a build failure rather than a
 # second cryptographic backend in the tree.
