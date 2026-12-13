@@ -102,7 +102,7 @@ Export a server's leaf certificate or verify an offline DER/PEM certificate file
 
 Design, architecture, and direction.
 
-Code and documentation co-authored by Antigravity (AI), guided by Roger Jørgensen.
+Code and documentation written by Antigravity (AI) and Mistral Vibe (AI), guided by Roger Jørgensen.
 
 ## License
 

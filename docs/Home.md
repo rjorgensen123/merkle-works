@@ -57,7 +57,7 @@ the threat model are in [`spec/`](../spec/).
 Design, architecture and structure; the decisions about what the crate does and deliberately
 does not do.
 
-The code and documentation are written by Mistral Vibe, an AI, guided by Roger Jørgensen.
+The code and documentation are written by Mistral Vibe and Antigravity (agy), AIs, guided by Roger Jørgensen.
 
 ## License
 

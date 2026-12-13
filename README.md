@@ -35,7 +35,7 @@ Specification and ecosystem posts on Merkle Tree Certificates (MTC):
 
 ## Status
 
-**0.1.3-rc1 is the current release candidate, not a production release.** This is experimental code — the API and the wire format follow a draft that is still moving.**
+**0.1.3-rc1 is the current release candidate, not a production release.** This is experimental code — the API and the wire format follow a draft that is still moving.
 
 ## Getting started
 
