@@ -62,6 +62,10 @@ semantic versioning.
   are verified with `verify_tls12_signature`; the server caps request headers at 16 KiB
   (431 + close); the module doc points at `server::BIND_ADDR`.
 - CI (`rust.yml`, GitHub + Gitea) now also triggers on changes under `test-pki/**`.
+- CI: all six workflows (GitHub + Gitea) now have a `concurrency` group
+  (`${{ github.workflow }}-${{ github.ref }}`) with `cancel-in-progress: true`, so a
+  new push cancels the previous run of that workflow instead of queueing another
+  parallel one.
 
 ### Notes
 

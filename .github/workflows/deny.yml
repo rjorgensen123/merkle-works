@@ -28,6 +28,12 @@ on:
   schedule:
     - cron: "17 5 * * 1"
 
+# One run per workflow and ref at a time: a new push cancels the run still in
+# progress instead of queueing yet another parallel one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 # Read the repository and nothing else.
 permissions:
   contents: read

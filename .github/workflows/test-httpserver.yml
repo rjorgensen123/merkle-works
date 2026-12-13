@@ -21,6 +21,14 @@ on:
       - ".github/workflows/test-httpserver.yml"
       - ".gitea/workflows/test-httpserver.yml"
 
+
+# One run per workflow and ref at a time: a new push cancels the run still in
+# progress instead of queueing yet another parallel one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Read the repository and nothing else.
 permissions:
   contents: read
 

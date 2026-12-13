@@ -22,6 +22,12 @@ on:
       - ".gitea/workflows/test-httpserver.yml"
 
 # PRECONDITION: a Gitea Actions runner must be registered.
+
+# One run per workflow and ref at a time: a new push cancels the run still in
+# progress instead of queueing yet another parallel one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test-httpserver:
     runs-on: ubuntu-latest
