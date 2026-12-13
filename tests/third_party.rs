@@ -12,7 +12,7 @@ use std::fs;
 
 const DOCUMENT: &str = "THIRD_PARTY_LICENSES.md";
 const RUST_SECTION: &str = "Rust crates";
-const OWN_PACKAGE: &str = "merkle-works";
+const OWN_PACKAGE: &str = "mtc-works";
 
 fn read(rel: &str) -> String {
     fs::read_to_string(format!("{}/{rel}", env!("CARGO_MANIFEST_DIR")))

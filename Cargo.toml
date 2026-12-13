@@ -1,5 +1,5 @@
 [package]
-name = "merkle-works"
+name = "mtc-works"
 version = "0.1.3-rc1"
 edition = "2024"
 # The crate follows the newest stable Rust it is built with and asks for it, with edition
@@ -34,6 +34,10 @@ include = [
 # The crate is published on crates.io, and only there: the list refuses any other
 # destination outright.
 publish = ["crates-io"]
+
+# The package is published as mtc-works; the library keeps the project name.
+[lib]
+name = "merkle_works"
 
 [dependencies]
 # Each dependency names, as its lowest version, the release Cargo.lock holds. Both are

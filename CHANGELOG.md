@@ -7,6 +7,11 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Notes
+
+- The package is published on crates.io as **mtc-works** (library name stays `merkle_works`);
+  the project and repository remain `merkle-works`.
+
 ## [0.1.3-rc1] — 2026-12-13
 
 ### Notes
