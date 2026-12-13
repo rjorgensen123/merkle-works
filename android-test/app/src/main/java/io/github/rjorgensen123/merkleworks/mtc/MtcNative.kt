@@ -89,6 +89,7 @@ object MtcNative {
         quorumOverride: String = "",
         inspectOnly: Boolean = false,
         forceBootstrap: Boolean = false,
+        allowTestPkiBootstrap: Boolean = true,
         timeoutSecs: Int = 10,
     ): FetchResult {
         val effectiveLogId = logIdOverride.trim().ifEmpty { cachedAnchors?.logId.orEmpty() }
@@ -110,6 +111,7 @@ object MtcNative {
             }
             appendLine("inspect_only=${if (inspectOnly) "true" else "false"}")
             appendLine("force_bootstrap=${if (forceBootstrap) "true" else "false"}")
+            appendLine("allow_test_pki_bootstrap=${if (allowTestPkiBootstrap) "true" else "false"}")
             appendLine("timeout_secs=$timeoutSecs")
         }
         val responseBytes = fetchMtc(kv.toByteArray(Charsets.UTF_8))
@@ -173,10 +175,14 @@ object MtcNative {
             )
         }
 
+        val isMtcCert = if (obj.has("isMtcCert")) obj.optBoolean("isMtcCert") else null
+
         return FetchResult(
             ok = obj.optBoolean("ok", false),
             mode = FetchMode.MTC,
             elapsedMs = obj.optLong("elapsedMs", 0L),
+            isMtcCert = isMtcCert,
+            leafSigAlgOid = obj.optString("leafSigAlgOid").ifEmpty { null },
             tlsVersion = obj.optString("tlsVersion").ifEmpty { null },
             cipherSuite = obj.optString("cipherSuite").ifEmpty { null },
             certChainLen = obj.optInt("certChainLen", 0),

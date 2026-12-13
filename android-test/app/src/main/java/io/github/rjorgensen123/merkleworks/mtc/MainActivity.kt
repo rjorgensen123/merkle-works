@@ -135,13 +135,14 @@ private fun MtcTestScreen(
     runAsync: (() -> FetchResult, (FetchResult) -> Unit) -> Unit,
     runBootstrapAsync: (() -> BootstrapResult, (BootstrapResult) -> Unit) -> Unit,
 ) {
-    var mode by remember { mutableStateOf(FetchMode.MTC) }
-    var url by remember { mutableStateOf(anchorCache.loadLastUrl("https://mtc.test:18443/")) }
+    var mode by remember { mutableStateOf(FetchMode.AUTO) }
+    var url by remember { mutableStateOf(anchorCache.loadLastUrl("https://www.cloudflare.com/")) }
     var sni by remember { mutableStateOf("") }
     var logId by remember { mutableStateOf("") }
     var cosignerId by remember { mutableStateOf("") }
     var quorum by remember { mutableStateOf("") }
     var inspectOnly by remember { mutableStateOf(false) }
+    var allowDemoBootstrap by remember { mutableStateOf(true) }
     var showAdvanced by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var bootstrapStatus by remember { mutableStateOf<String?>(null) }
@@ -185,29 +186,39 @@ private fun MtcTestScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Mode switch: MTC vs Standard X.509
+            // Mode switch: Auto (MTC -> X.509 fallback) | Kun MTC | Kun X.509
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                SegmentedButton(
+                    selected = mode == FetchMode.AUTO,
+                    onClick = { mode = FetchMode.AUTO },
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 3),
+                ) {
+                    Text("Auto")
+                }
                 SegmentedButton(
                     selected = mode == FetchMode.MTC,
                     onClick = { mode = FetchMode.MTC },
-                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 3),
                 ) {
-                    Text("MTC (Merkle)")
+                    Text("Kun MTC")
                 }
                 SegmentedButton(
                     selected = mode == FetchMode.X509,
                     onClick = { mode = FetchMode.X509 },
-                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                    shape = SegmentedButtonDefaults.itemShape(index = 2, count = 3),
                 ) {
-                    Text("Vanlig X.509")
+                    Text("Kun X.509")
                 }
             }
 
             Text(
-                text = if (mode == FetchMode.MTC) {
-                    "Henter offentlige trust anchors fra /test-pki/anchors.txt og /test-pki/cosigner-pub.der ved første oppkobling, og verifiserer serverens MTC (RFC 9162 + ML-DSA-65)."
-                } else {
-                    "Verifiserer vanlig X.509-sertifikatkjede mot Androids system-CA-er (HttpsURLConnection)."
+                text = when (mode) {
+                    FetchMode.AUTO ->
+                        "Sjekker sertifikatet først: bruker MTC hvis serveren sender id-alg-mtcProof, ellers faller den automatisk tilbake til vanlig X.509 mot Androids system-CA-er."
+                    FetchMode.MTC ->
+                        "Streng MTC-modus (fail-closed): krever Merkle Tree Certificate (RFC 9162 + ML-DSA-65) og avviser vanlige X.509-sertifikater."
+                    FetchMode.X509 ->
+                        "Verifiserer kun vanlig X.509-sertifikatkjede mot Androids system-CA-er (HttpsURLConnection)."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -232,6 +243,7 @@ private fun MtcTestScreen(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 val presets = listOf(
+                    "cloudflare.com" to "https://www.cloudflare.com/",
                     "mtc.test:18443" to "https://mtc.test:18443/",
                     "merkle-works" to "https://github.com/rjorgensen123/merkle-works",
                 )
@@ -248,8 +260,7 @@ private fun MtcTestScreen(
                 }
             }
 
-            if (mode == FetchMode.MTC) {
-                // Trust Anchor Bootstrap Card
+            if (mode == FetchMode.AUTO || mode == FetchMode.MTC) {
                 Card(
                     colors = CardDefaults.cardColors(
                         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -268,7 +279,7 @@ private fun MtcTestScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                text = "Trust Anchors (HTTPS bootstrap)",
+                                text = "MTC Trust Anchors",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -279,7 +290,7 @@ private fun MtcTestScreen(
 
                         if (cachedAnchors != null) {
                             Text(
-                                text = "Lastet fra ${cachedAnchors.origin}/test-pki/",
+                                text = "Lagret fra ${cachedAnchors.origin}/test-pki/",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontWeight = FontWeight.Medium,
                             )
@@ -291,10 +302,10 @@ private fun MtcTestScreen(
                             )
                         } else {
                             Text(
-                                text = if (currentOrigin != null) {
-                                    "Ingen anchors lagret for $currentOrigin enda. Henter kun ${engineInfo.bootstrapAnchorsPath} og ${engineInfo.bootstrapCosignerKeyPath} ved første oppkobling."
+                                text = if (allowDemoBootstrap) {
+                                    "Ingen lagrede anchors for ${currentOrigin ?: "denne serveren"}. Henter kun ${engineInfo.bootstrapAnchorsPath} og ${engineInfo.bootstrapCosignerKeyPath} hvis serveren faktisk sender et MTC."
                                 } else {
-                                    "Skriv inn en gyldig https://<server>:<port>-adresse for å hente trust anchors."
+                                    "Ingen lagrede anchors for ${currentOrigin ?: "denne serveren"} og /test-pki/ demo-bootstrap er av."
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -343,7 +354,7 @@ private fun MtcTestScreen(
                                 },
                                 enabled = !loading && currentOrigin != null,
                             ) {
-                                Text(if (cachedAnchors != null) "Hent anchors på nytt" else "Hent anchors nå")
+                                Text(if (cachedAnchors != null) "Hent anchors på nytt" else "Hent test-pki")
                             }
 
                             if (cachedAnchors != null && currentOrigin != null) {
@@ -375,13 +386,21 @@ private fun MtcTestScreen(
                                 .padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            OutlinedTextField(
-                                value = sni,
-                                onValueChange = { sni = it },
-                                label = { Text("SNI / Host override (valgfritt)") },
-                                singleLine = true,
+                            Row(
                                 modifier = Modifier.fillMaxWidth(),
-                            )
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Tillat /test-pki/ demo-bootstrap hvis MTC mangler lokal anchor",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Switch(
+                                    checked = allowDemoBootstrap,
+                                    onCheckedChange = { allowDemoBootstrap = it },
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -397,6 +416,13 @@ private fun MtcTestScreen(
                                     onCheckedChange = { inspectOnly = it },
                                 )
                             }
+                            OutlinedTextField(
+                                value = sni,
+                                onValueChange = { sni = it },
+                                label = { Text("SNI / Host override (valgfritt)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                             OutlinedTextField(
                                 value = logId,
                                 onValueChange = { logId = it },
@@ -440,12 +466,14 @@ private fun MtcTestScreen(
                         val cosignerIdVal = cosignerId
                         val quorumVal = quorum
                         val inspectVal = inspectOnly
+                        val demoBootstrapVal = allowDemoBootstrap
                         val anchorsSnapshot = cachedAnchors
                         anchorCache.saveLastUrl(targetUrl)
                         runAsync(
                             {
-                                if (activeMode == FetchMode.MTC) {
-                                    MtcNative.fetch(
+                                when (activeMode) {
+                                    FetchMode.X509 -> StandardX509Client.fetch(targetUrl)
+                                    FetchMode.MTC -> MtcNative.fetch(
                                         url = targetUrl,
                                         sni = sniVal,
                                         cachedAnchors = anchorsSnapshot,
@@ -453,9 +481,34 @@ private fun MtcTestScreen(
                                         cosignerIdOverride = cosignerIdVal,
                                         quorumOverride = quorumVal,
                                         inspectOnly = inspectVal,
+                                        allowTestPkiBootstrap = demoBootstrapVal,
                                     )
-                                } else {
-                                    StandardX509Client.fetch(targetUrl)
+                                    FetchMode.AUTO -> {
+                                        val mtcRes = MtcNative.fetch(
+                                            url = targetUrl,
+                                            sni = sniVal,
+                                            cachedAnchors = anchorsSnapshot,
+                                            logIdOverride = logIdVal,
+                                            cosignerIdOverride = cosignerIdVal,
+                                            quorumOverride = quorumVal,
+                                            inspectOnly = inspectVal,
+                                            allowTestPkiBootstrap = demoBootstrapVal,
+                                        )
+                                        if (mtcRes.isMtcCert == false && !inspectVal) {
+                                            val oidTxt = mtcRes.leafSigAlgOid ?: "ukjent OID"
+                                            val x509Res = StandardX509Client.fetch(targetUrl)
+                                            x509Res.copy(
+                                                elapsedMs = mtcRes.elapsedMs + x509Res.elapsedMs,
+                                                isMtcCert = false,
+                                                leafSigAlgOid = mtcRes.leafSigAlgOid,
+                                                fellBackToX509 = true,
+                                                fallbackReason =
+                                                    "Server sendte vanlig X.509 ($oidTxt), ikke MTC (id-alg-mtcProof) — falt tilbake til Androids system-CA-er.",
+                                            )
+                                        } else {
+                                            mtcRes
+                                        }
+                                    }
                                 }
                             },
                             { res ->
@@ -463,7 +516,7 @@ private fun MtcTestScreen(
                                     anchorCache.save(fresh)
                                     cacheVersion++
                                     bootstrapStatus =
-                                        "Bootstrappet anchors fra ${fresh.origin}/test-pki/ før verifisering"
+                                        "Bootstrappet anchors fra ${fresh.origin}/test-pki/ etter MTC-deteksjon"
                                 }
                                 result = res
                                 loading = false
@@ -481,10 +534,16 @@ private fun MtcTestScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                     }
-                    Text(if (mode == FetchMode.MTC) "Hent med MTC" else "Hent med X.509")
+                    Text(
+                        when (mode) {
+                            FetchMode.AUTO -> "Hent (Auto)"
+                            FetchMode.MTC -> "Hent med MTC"
+                            FetchMode.X509 -> "Hent med X.509"
+                        },
+                    )
                 }
 
-                if (mode == FetchMode.MTC) {
+                if (mode == FetchMode.AUTO || mode == FetchMode.MTC) {
                     OutlinedButton(
                         onClick = {
                             loading = true
@@ -534,6 +593,8 @@ private fun ResultSection(res: FetchResult) {
         res.mode == FetchMode.MTC && res.mtcVerified -> "MTC VERIFISERT OK"
         res.mode == FetchMode.MTC && res.inspectOnly && res.ok -> "MTC INSPEKSJON (IKKE VERIFISERT)"
         res.mode == FetchMode.MTC -> "MTC VERIFISERING FEILET"
+        res.mode == FetchMode.X509 && res.fellBackToX509 && res.ok -> "X.509 VERIFISERT (FALLBACK)"
+        res.mode == FetchMode.X509 && res.fellBackToX509 -> "X.509 FALLBACK FEILET"
         res.mode == FetchMode.X509 && res.ok -> "VANLIG X.509 VERIFISERT OK"
         else -> "VANLIG X.509 FEILET"
     }
@@ -554,8 +615,13 @@ private fun ResultSection(res: FetchResult) {
                 fontWeight = FontWeight.Bold,
                 color = bannerFg,
             )
+            val modeLabel = when {
+                res.fellBackToX509 -> "Auto → Vanlig X.509"
+                res.mode == FetchMode.MTC -> "MTC"
+                else -> "Vanlig X.509"
+            }
             val metaParts = buildList {
-                add("Modus: ${if (res.mode == FetchMode.MTC) "MTC" else "Vanlig X.509"}")
+                add("Verifisert som: $modeLabel")
                 add("${res.elapsedMs} ms")
                 if (res.statusLine != null) add(res.statusLine)
             }
@@ -567,6 +633,13 @@ private fun ResultSection(res: FetchResult) {
             if (res.tlsVersion != null || res.cipherSuite != null) {
                 Text(
                     text = listOfNotNull(res.tlsVersion, res.cipherSuite).joinToString(" / "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = bannerFg,
+                )
+            }
+            res.fallbackReason?.let { reason ->
+                Text(
+                    text = reason,
                     style = MaterialTheme.typography.labelSmall,
                     color = bannerFg,
                 )
@@ -621,6 +694,12 @@ private fun ResultSection(res: FetchResult) {
                     if (res.certChainLen > 0) {
                         DetailLine("Sertifikater sendt", "${res.certChainLen} (${res.leafCertBytes} bytes)")
                     }
+                    res.leafSigAlgOid?.let {
+                        DetailLine(
+                            "Leaf SigAlg OID",
+                            "$it (${if (res.isMtcCert == true) "MTC" else "ikke MTC"})",
+                        )
+                    }
                     res.tlsSigScheme?.let {
                         DetailLine(
                             "TLS Handshake Sig",
@@ -628,7 +707,6 @@ private fun ResultSection(res: FetchResult) {
                         )
                     }
                     res.mtc?.let { m ->
-                        DetailLine("SigAlg OID", "id-alg-mtcProof (${m.sigAlgOid})")
                         DetailLine("Log / Index", "log=${m.logNumber}, entry index=${m.index}")
                         DetailLine("Serial", m.serialHex)
                         DetailLine("Subject", m.subject)
@@ -666,7 +744,11 @@ private fun ResultSection(res: FetchResult) {
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = "Vanlig X.509-sertifikat",
+                        text = if (res.fellBackToX509) {
+                            "Vanlig X.509-sertifikat (automatisk fallback)"
+                        } else {
+                            "Vanlig X.509-sertifikat"
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )

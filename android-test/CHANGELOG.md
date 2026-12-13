@@ -8,6 +8,22 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-13
+
+### Changed
+
+- Probed the server's TLS leaf certificate **before** attempting any `/test-pki/`
+  trust-anchor bootstrap: non-MTC servers (such as `https://www.cloudflare.com/`) no
+  longer fail on missing `/test-pki/anchors.txt`.
+- Added **Auto (MTC → X.509 fallback)** as the default mode alongside **Kun MTC**
+  (fail-closed) and **Kun X.509**: when a server presents a standard X.509 certificate
+  instead of `id-alg-mtcProof`, Auto mode automatically verifies the chain via Android's
+  platform CA trust store (`HttpsURLConnection`) and labels the result as X.509 fallback.
+- Added a toggle in Advanced to disable `/test-pki/` demo-bootstrap when strict local
+  trust anchors only are desired, plus a quick-fill preset for `www.cloudflare.com`.
+- Bumped Android `versionCode` to `3`, `versionName` to `0.2.1`, and `mtc-android-core` to
+  `0.2.1`.
+
 ## [0.2.0] — 2026-12-13
 
 ### Changed

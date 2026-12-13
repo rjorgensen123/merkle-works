@@ -4,20 +4,22 @@ A minimal Android test app for **Merkle Tree Certificates (MTC)** implementing
 `draft-ietf-plants-merkle-tree-certs-09`, part of
 [merkle-works](https://github.com/rjorgensen123/merkle-works).
 
-It lets you toggle directly between **MTC (Merkle)** and **Standard X.509** verification
-for the same URL/file on an Android phone (`arm64-v8a`, Android 8.0+ / API 26+):
+It lets you test **Auto (MTC → X.509 fallback)**, **MTC-only**, and **Standard X.509**
+verification for any URL/file on an Android phone (`arm64-v8a`, Android 8.0+ / API 26+):
 
-- **MTC (Merkle):** Runs the pure-Rust MTC engine (`rustls` + `rustls-rustcrypto` + `sha2` +
-  `ml-dsa`) compiled to `libmtc_android.so` via JNI. At first connection to a server, it
-  bootstraps public trust anchors over HTTPS from **only**
-  `https://<server>:<port>/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der`, caches
-  the parsed public anchors per server origin, and then strictly verifies the server's TLS
-  handshake signature (including ML-DSA-65 `0x0905`), `id-alg-mtcProof` structure, RFC 9162
-  Merkle inclusion proof, and ML-DSA-65 cosignature quorum (with optional UI overrides and
-  `--inspect` mode).
-- **Standard X.509:** Fetches the same URL using Android's native `HttpsURLConnection` and
-  platform CA trust store, showing X.509 certificate details or the exact platform rejection
-  when a server presents an MTC.
+- **Auto (MTC → X.509 fallback):** Inspects the server's leaf certificate first. If the
+  server presents an MTC (`id-alg-mtcProof`), it verifies the certificate with the pure-Rust
+  MTC engine (`rustls` + `rustls-rustcrypto` + `sha2` + `ml-dsa`, bootstrapping public
+  anchors strictly from `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` when demo
+  bootstrap is enabled and no local anchors are cached). If the server presents a standard
+  X.509 certificate (for example `https://www.cloudflare.com/`), it skips `/test-pki/` and
+  automatically falls back to Android's native `HttpsURLConnection` and system CA trust
+  store.
+- **Kun MTC (fail-closed):** Requires a valid MTC (`id-alg-mtcProof`, RFC 9162 Merkle
+  inclusion proof, and ML-DSA-65 cosignature quorum) and rejects standard X.509 servers.
+- **Kun X.509:** Fetches the URL using Android's native `HttpsURLConnection` and platform
+  CA trust store, showing X.509 certificate details or the exact platform rejection when a
+  server presents an MTC.
 - **Offline self-test:** Verifies the bundled `test-pki/mtc.der` natively on-device.
 
 ## Building

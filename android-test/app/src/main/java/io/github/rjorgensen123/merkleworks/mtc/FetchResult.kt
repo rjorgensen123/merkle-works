@@ -5,6 +5,7 @@
 package io.github.rjorgensen123.merkleworks.mtc
 
 enum class FetchMode {
+    AUTO,
     MTC,
     X509,
 }
@@ -72,6 +73,10 @@ data class FetchResult(
     val ok: Boolean,
     val mode: FetchMode,
     val elapsedMs: Long,
+    val isMtcCert: Boolean? = null,
+    val leafSigAlgOid: String? = null,
+    val fellBackToX509: Boolean = false,
+    val fallbackReason: String? = null,
     val tlsVersion: String? = null,
     val cipherSuite: String? = null,
     val certChainLen: Int = 0,
