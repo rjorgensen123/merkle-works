@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 # The crate under test, the repository root.
-merkle-works = { path = ".." }
+mtc-works = { path = ".." }
 # Same pins as merkle-works / the family.
 krypto = "=0.10.0-rc4"
 rustls-pki-types = "1.15.1"
