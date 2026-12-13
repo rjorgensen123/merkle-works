@@ -1,0 +1,52 @@
+# Gitea Actions: Android test.
+#
+# Runs only when android-test/** changes. Gates on the Rust core the Gradle app embeds; the app needs the Android SDK and is built by its author.
+# The same steps as .github/workflows/android-test.yml, in the same rust:1-trixie container;
+# only the checkout differs.
+# PRECONDITION: a Gitea Actions runner must be registered.
+name: Android test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android-test/rust-core/**"
+      - ".github/workflows/android-test.yml"
+      - ".gitea/workflows/android-test.yml"
+  pull_request:
+    paths:
+      - "android-test/rust-core/**"
+      - ".github/workflows/android-test.yml"
+      - ".gitea/workflows/android-test.yml"
+
+jobs:
+  android_test.yml:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: rust:1-trixie
+    defaults:
+      run:
+        working-directory: android-test/rust-core
+    steps:
+      - name: Checkout (no third-party action)
+        run: |
+          git config --global --add safe.directory '*'
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH=$(printf '%s' "x-access-token:${{ github.token }}" | base64 -w0)
+          git -c http.extraheader="Authorization: basic ${AUTH}" \
+              fetch -q --depth 1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Use the Rust the code asks for
+        run: |
+          RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST"
+
+      - name: Clippy (report only)
+        run: cargo clippy --all-targets --locked
+
+      - name: Test
+        run: cargo test --locked --all-targets

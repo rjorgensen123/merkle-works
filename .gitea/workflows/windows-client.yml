@@ -1,0 +1,52 @@
+# Gitea Actions: Windows client.
+#
+# Runs only when windows-client/** changes. Clippy reports without -D warnings; the tests are the gate.
+# The same steps as .github/workflows/windows-client.yml, in the same rust:1-trixie container;
+# only the checkout differs.
+# PRECONDITION: a Gitea Actions runner must be registered.
+name: Windows client
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows-client/**"
+      - ".github/workflows/windows-client.yml"
+      - ".gitea/workflows/windows-client.yml"
+  pull_request:
+    paths:
+      - "windows-client/**"
+      - ".github/workflows/windows-client.yml"
+      - ".gitea/workflows/windows-client.yml"
+
+jobs:
+  windows_client.yml:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: rust:1-trixie
+    defaults:
+      run:
+        working-directory: windows-client
+    steps:
+      - name: Checkout (no third-party action)
+        run: |
+          git config --global --add safe.directory '*'
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH=$(printf '%s' "x-access-token:${{ github.token }}" | base64 -w0)
+          git -c http.extraheader="Authorization: basic ${AUTH}" \
+              fetch -q --depth 1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Use the Rust the code asks for
+        run: |
+          RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST"
+
+      - name: Clippy (report only)
+        run: cargo clippy --all-targets --locked
+
+      - name: Test
+        run: cargo test --locked --all-targets

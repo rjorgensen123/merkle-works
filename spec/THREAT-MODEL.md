@@ -1,6 +1,6 @@
 # THREAT-MODEL (merkle-works)
 
-**Spec version:** 0.1 (2026-12-13) · **Applies from:** merkle-works 0.1.0-rc2 ·
+**Spec version:** 0.1 (2026-12-13) · **Applies from:** merkle-works 0.1.3-rc1 ·
 **Draft:** draft-ietf-plants-merkle-tree-certs-09 (see [SURVEY-plants-mtc.md](SURVEY-plants-mtc.md))
 
 ## 1. What is protected

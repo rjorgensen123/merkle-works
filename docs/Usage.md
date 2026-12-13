@@ -18,7 +18,7 @@ logs nothing. The rhythm is yours.
 
 ```toml
 [dependencies]
-merkle-works = "0.1.0-rc2"
+merkle-works = "0.1.3-rc1"
 ```
 
 The crate version is available to the application:

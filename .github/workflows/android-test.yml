@@ -1,0 +1,49 @@
+# GitHub Actions: the android-test's Rust core (mtc-android-core).
+#
+# Runs only when android-test/** changes. The Gradle app needs the Android SDK, which
+# this runner does not have, so CI gates on the Rust core that the app embeds; the app
+# itself is built by its author.
+name: Android test
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "android-test/**"
+      - ".github/workflows/android-test.yml"
+      - ".gitea/workflows/android-test.yml"
+  pull_request:
+    paths:
+      - "android-test/**"
+      - ".github/workflows/android-test.yml"
+      - ".gitea/workflows/android-test.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  android-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: rust:1-trixie
+    defaults:
+      run:
+        working-directory: android-test/rust-core
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Use the Rust the core asks for
+        run: |
+          RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST"
+
+      - name: Clippy (report only)
+        run: cargo clippy --all-targets --locked
+
+      - name: Test
+        run: cargo test --locked --all-targets

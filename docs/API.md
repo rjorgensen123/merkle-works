@@ -153,11 +153,11 @@ pub enum MtcError {
 
 ## Features
 
-0.1.0-rc2 has no cargo features.
+0.1.3-rc1 has no cargo features.
 
 ## Logging
 
-0.1.0-rc2 emits no log events.
+0.1.3-rc1 emits no log events.
 
 | Event | When | Fields |
 |---|---|---|

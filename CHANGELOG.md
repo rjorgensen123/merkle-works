@@ -17,6 +17,14 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.1.3-rc1] — 2026-12-13
+
+### Notes
+
+- Release candidate, not a production release. CI is split per area: the crate, the
+  windows-client and the android-test each run their own tests when their paths change.
+
+
 ## [0.1.0] — 2026-12-13
 
 ### Notes

@@ -1,0 +1,50 @@
+# GitHub Actions: the windows-client (mtc-windows-client).
+#
+# Runs only when windows-client/** changes. The crate is pure Rust and is built and
+# tested for the host target here; the Windows binary itself is cross-compiled by its
+# author. Clippy runs without -D warnings: the client is another author's code and its
+# existing warnings are not this workflow's gate — the tests are.
+name: Windows client
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows-client/**"
+      - ".github/workflows/windows-client.yml"
+      - ".gitea/workflows/windows-client.yml"
+  pull_request:
+    paths:
+      - "windows-client/**"
+      - ".github/workflows/windows-client.yml"
+      - ".gitea/workflows/windows-client.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: rust:1-trixie
+    defaults:
+      run:
+        working-directory: windows-client
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Use the Rust the client asks for
+        run: |
+          RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST"
+
+      - name: Clippy (report only)
+        run: cargo clippy --all-targets --locked
+
+      - name: Test
+        run: cargo test --locked --all-targets
