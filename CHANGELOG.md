@@ -11,6 +11,26 @@ semantic versioning.
 
 - `test-httpserver`: `rustls` and `tokio-rustls` are built without their `tls12` feature.
   The demo server and client pin TLS 1.3, so TLS 1.2 support was never used.
+- `test-httpserver`: a failed `accept` no longer stops the server. The error is logged and
+  the next `accept` follows after a pause of 100 ms, so one failure (for example too many
+  open files) does not end the server and a lasting one does not spin the accept loop.
+- `test-httpserver`: the server handles at most 256 connections at a time, and each
+  connection gets 10 seconds in total for the TLS handshake, reading the request and
+  sending the response; a connection that runs out of time is closed and logged. Further
+  peers wait in the kernel's accept queue until a place is free. Before, every connection
+  got its own task without limit and could stay open without end, so peers could hold
+  server resources without bound.
+- `test-httpserver`: `demo-pki.bin` is written with mode 0600 on unix, also when the file
+  already exists, because it holds the leaf and cosigner private keys.
+- `test-httpserver`: the server issues a new demo PKI only when `demo-pki.bin` does not
+  exist. Any other load failure ends the server with an error that names the file, and the
+  file is left untouched. Before, any failure (for example a damaged or unreadable file)
+  replaced the file with a new PKI.
+- `test-httpserver`: peer-supplied text in the server's log lines (request path, user
+  agent, handshake error) is escaped and cut: every character outside printable ASCII
+  becomes `\u{<hex>}`, a backslash becomes `\\`, and the escaped text is cut at 200
+  characters with `...[cut]`. A peer can no longer put line breaks or terminal escape
+  sequences into the log, or more than 200 escaped characters per field.
 
 ### Notes
 

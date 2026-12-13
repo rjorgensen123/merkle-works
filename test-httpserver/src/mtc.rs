@@ -46,6 +46,8 @@ pub fn test_pki_dir() -> String {
     format!("{}/../test-pki", env!("CARGO_MANIFEST_DIR"))
 }
 
+/// Write the full demo PKI, private keys included, to `path`. On unix the file gets mode
+/// 0600, also when it existed before.
 pub fn save(pki: &DemoPki, path: &str) -> std::io::Result<()> {
     let mut out = Vec::new();
     let put = |out: &mut Vec<u8>, b: &[u8]| {
@@ -58,7 +60,29 @@ pub fn save(pki: &DemoPki, path: &str) -> std::io::Result<()> {
     put(&mut out, pki.anchors.log_id.as_bytes());
     put(&mut out, pki.anchors.cosigners[0].id.as_bytes());
     put(&mut out, &pki.cosigner_key_pkcs8);
-    std::fs::write(path, out)
+    write_private_file(path, &out)
+}
+
+/// Write `bytes` to `path` readable and writable by the owner only (mode 0600). An existing
+/// file is emptied and gets mode 0600 before the bytes are written.
+#[cfg(unix)]
+fn write_private_file(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)
+}
+
+/// Write `bytes` to `path`; outside unix the file keeps the platform's default permissions.
+#[cfg(not(unix))]
+fn write_private_file(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)
 }
 
 pub fn load(path: &str) -> std::io::Result<DemoPki> {
@@ -241,9 +265,53 @@ pub fn write_public(pki: &DemoPki, dir: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A demo PKI whose private keys and certificate are placeholder bytes, so a test that
+/// writes the PKI file puts no key material on disk.
+#[cfg(test)]
+pub(crate) fn placeholder_pki() -> DemoPki {
+    let mut pki = issue();
+    pki.mtc_cert = CertificateDer::from(b"placeholder certificate".to_vec());
+    pki.leaf_key_pkcs8 = b"placeholder leaf key".to_vec();
+    pki.cosigner_key_pkcs8 = b"placeholder cosigner key".to_vec();
+    pki
+}
+
+/// A fresh directory under the system temporary directory for one test's files.
+#[cfg(test)]
+pub(crate) fn scratch_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("test-httpserver-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create the test's scratch directory");
+    dir
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_mode_0600_also_over_an_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &str| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = scratch_dir("save-mode");
+        let path_buf = dir.join(PKI_FILE);
+        let path = path_buf.to_str().expect("scratch path is UTF-8");
+        let pki = placeholder_pki();
+
+        save(&pki, path).unwrap();
+        assert_eq!(mode(path), 0o600);
+        let written = std::fs::read(path).unwrap();
+
+        // An existing, longer file with another mode.
+        std::fs::write(path, vec![0xaa; written.len() + 100]).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save(&pki, path).unwrap();
+        assert_eq!(mode(path), 0o600);
+        assert_eq!(std::fs::read(path).unwrap(), written);
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn issue_and_verify_roundtrip() {

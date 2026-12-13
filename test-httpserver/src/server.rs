@@ -7,16 +7,37 @@
 /// Where the server listens. "0.0.0.0:18443" = all interfaces, port 18443.
 pub const BIND_ADDR: &str = "0.0.0.0:18443"; // ← e.g. "0.0.0.0:443" for HTTPS
 
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
 use crate::mtc;
 
 const PAGE: &str = "<html><body><h1>merkle-works demo</h1><p>Served over TLS with a Merkle Tree Certificate (standalone MTC).</p></body></html>\n";
+
+/// The most connections the server handles at a time. Further peers are not accepted until a
+/// place is free; until then they wait in the kernel's accept queue.
+const MAX_CONNECTIONS: usize = 256;
+
+/// The time limit for one whole connection: TLS handshake, reading the request and sending
+/// the response. A connection that runs out of time is closed.
+const CONNECTION_TIME_LIMIT: Duration = Duration::from_secs(10);
+
+/// The pause after a failed `accept` before the next one, so that a lasting error (for
+/// example too many open files) does not spin the accept loop.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
+
+/// The longest peer-supplied text, in characters after escaping, that goes into a log line.
+const MAX_LOGGED_PEER_TEXT: usize = 200;
+
+/// Appended to peer-supplied text that was cut at [`MAX_LOGGED_PEER_TEXT`].
+const LOG_CUT_MARKER: &str = "...[cut]";
 
 /// Serve one file from the repository's public `test-pki/` directory (anchors + sample
 /// MTC — public by design, no private keys). Only plain file names are allowed.
@@ -36,111 +57,218 @@ fn serve_test_pki(name: &str) -> Option<(&'static str, Vec<u8>)> {
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Share one PKI with the client through the demo-pki.bin file: reuse it if a previous
-    // server run wrote it, otherwise issue a fresh one and write it.
-    let pki = match mtc::load(&mtc::pki_file()) {
+    // server run wrote it, issue a fresh one and write it when the file does not exist.
+    let pki = load_or_issue_pki(&mtc::pki_file(), mtc::issue)?;
+    let acceptor = tls_acceptor(pki)?;
+    let listener = TcpListener::bind(BIND_ADDR).await?;
+    println!(
+        "serving https://{BIND_ADDR}/ (all interfaces) with a standalone MTC (leaf key P-256, cosigner ML-DSA-65)"
+    );
+    serve(listener, acceptor, MAX_CONNECTIONS, CONNECTION_TIME_LIMIT).await?;
+    Ok(())
+}
+
+/// Load the demo PKI from `path`, or issue one with `issue` and write it there when the file
+/// does not exist. Any other load failure is an error, and the file is left untouched.
+fn load_or_issue_pki(
+    path: &str,
+    issue: fn() -> mtc::DemoPki,
+) -> Result<mtc::DemoPki, Box<dyn std::error::Error>> {
+    match mtc::load(path) {
         Ok(pki) => {
-            println!("reusing {} (trust anchors unchanged)", mtc::pki_file());
-            pki
+            println!("reusing {path} (trust anchors unchanged)");
+            Ok(pki)
         }
-        Err(_) => {
-            let pki = mtc::issue();
-            mtc::save(&pki, &mtc::pki_file())?;
-            println!("issued a fresh demo PKI into {}", mtc::pki_file());
-            pki
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let pki = issue();
+            mtc::save(&pki, path)?;
+            println!("issued a fresh demo PKI into {path}");
+            Ok(pki)
         }
-    };
+        Err(e) => Err(format!("cannot load the demo PKI from {path}: {e}").into()),
+    }
+}
+
+/// Build the TLS 1.3 acceptor that presents the PKI's MTC with its leaf key.
+fn tls_acceptor(pki: mtc::DemoPki) -> Result<TlsAcceptor, rustls::Error> {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.leaf_key_pkcs8));
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
-        .with_single_cert(vec![pki.mtc_cert.clone()], key)?;
-    let acceptor = TlsAcceptor::from(Arc::new(config));
-    let listener = TcpListener::bind(BIND_ADDR).await?;
-    println!(
-        "serving https://{BIND_ADDR}/ (all interfaces) with a standalone MTC (leaf key P-256, cosigner ML-DSA-65)"
-    );
+        .with_single_cert(vec![pki.mtc_cert], key)?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Accept connections on `listener` and serve each one in its own task: at most
+/// `max_connections` at a time, each within `connection_time_limit`. A failed `accept` is
+/// logged and retried after [`ACCEPT_ERROR_PAUSE`]. Returns only on an error.
+async fn serve(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    max_connections: usize,
+    connection_time_limit: Duration,
+) -> std::io::Result<()> {
+    if max_connections == 0 || max_connections > Semaphore::MAX_PERMITS {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "max_connections must be between 1 and {}, got {max_connections}",
+                Semaphore::MAX_PERMITS
+            ),
+        ));
+    }
+    if connection_time_limit.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "connection_time_limit must be greater than zero",
+        ));
+    }
+    let places = Arc::new(Semaphore::new(max_connections));
     loop {
-        let (stream, addr) = listener.accept().await?;
+        // Take a place before accepting, so peers beyond the limit wait in the kernel's queue.
+        let place = Arc::clone(&places).acquire_owned().await.map_err(|e| {
+            std::io::Error::other(format!("waiting for a free connection place failed: {e}"))
+        })?;
+        let (stream, addr) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                println!("accept failed: {e} (next attempt in {ACCEPT_ERROR_PAUSE:?})");
+                tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+                continue;
+            }
+        };
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
-            let mut tls = match acceptor.accept(stream).await {
-                Ok(t) => t,
-                Err(e) => {
-                    // The client rejected the certificate (e.g. it does not know
-                    // id-alg-mtcProof) or the handshake failed: no MTC was accepted.
-                    println!("handshake FAILED from {addr}: {e}");
-                    return;
-                }
-            };
-            // Drain the request headers, capped: an oversized header block gets a 431
-            // and the connection is closed instead of buffering without bound.
-            const MAX_HEADER_BYTES: usize = 16 * 1024;
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 1024];
-            let mut headers_done = false;
-            loop {
-                match tls.read(&mut tmp).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        buf.extend_from_slice(&tmp[..n]);
-                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                            headers_done = true;
-                            break;
-                        }
-                        if buf.len() > MAX_HEADER_BYTES {
-                            break;
-                        }
-                    }
-                }
+            let _place = place;
+            let connection = handle_connection(acceptor, stream, addr);
+            if tokio::time::timeout(connection_time_limit, connection)
+                .await
+                .is_err()
+            {
+                println!(
+                    "closed connection from {addr}: time limit of {connection_time_limit:?} reached"
+                );
             }
-            if !headers_done {
-                if buf.len() > MAX_HEADER_BYTES {
-                    let resp = "HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
-                    let _ = tls.write_all(resp.as_bytes()).await;
-                    let _ = tls.shutdown().await;
-                    println!("rejected oversized headers from {addr} (> {MAX_HEADER_BYTES} bytes)");
-                }
-                return; // client went away mid-headers
-            }
-            let ua = String::from_utf8_lossy(&buf)
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("user-agent:"))
-                .unwrap_or("user-agent: (none)")
-                .trim()
-                .to_string();
-            let path = String::from_utf8_lossy(&buf)
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .unwrap_or("/")
-                .to_string();
-            // Public trust anchors for clients (Android/Windows/Linux) to fetch:
-            // GET /test-pki/anchors.txt, /test-pki/cosigner-pub.der, /test-pki/mtc.der
-            let (status, ctype, body): (&str, &str, Vec<u8>) =
-                if let Some(name) = path.strip_prefix("/test-pki/") {
-                    match serve_test_pki(name) {
-                        Some((ctype, bytes)) => ("200 OK", ctype, bytes),
-                        None => ("404 Not Found", "text/plain", b"no such file\n".to_vec()),
-                    }
-                } else {
-                    ("200 OK", "text/html", PAGE.as_bytes().to_vec())
-                };
-            let response = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = tls.write_all(response.as_bytes()).await;
-            let _ = tls.write_all(&body).await;
-            let _ = tls.shutdown().await;
-            println!("served {path} to {addr} [{ua}]");
         });
     }
 }
 
+/// Serve one connection: TLS handshake, read the request headers, send the response.
+async fn handle_connection(acceptor: TlsAcceptor, stream: TcpStream, addr: SocketAddr) {
+    let mut tls = match acceptor.accept(stream).await {
+        Ok(t) => t,
+        Err(e) => {
+            // The client rejected the certificate (e.g. it does not know
+            // id-alg-mtcProof) or the handshake failed: no MTC was accepted.
+            println!(
+                "handshake FAILED from {addr}: {}",
+                escape_for_log(&e.to_string())
+            );
+            return;
+        }
+    };
+    // Drain the request headers, capped: an oversized header block gets a 431
+    // and the connection is closed instead of buffering without bound.
+    const MAX_HEADER_BYTES: usize = 16 * 1024;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let mut headers_done = false;
+    loop {
+        match tls.read(&mut tmp).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    headers_done = true;
+                    break;
+                }
+                if buf.len() > MAX_HEADER_BYTES {
+                    break;
+                }
+            }
+        }
+    }
+    if !headers_done {
+        if buf.len() > MAX_HEADER_BYTES {
+            let resp = "HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let _ = tls.write_all(resp.as_bytes()).await;
+            let _ = tls.shutdown().await;
+            println!("rejected oversized headers from {addr} (> {MAX_HEADER_BYTES} bytes)");
+        }
+        return; // client went away mid-headers
+    }
+    let ua = String::from_utf8_lossy(&buf)
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("user-agent:"))
+        .unwrap_or("user-agent: (none)")
+        .trim()
+        .to_string();
+    let path = String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("/")
+        .to_string();
+    // Public trust anchors for clients (Android/Windows/Linux) to fetch:
+    // GET /test-pki/anchors.txt, /test-pki/cosigner-pub.der, /test-pki/mtc.der
+    let (status, ctype, body): (&str, &str, Vec<u8>) =
+        if let Some(name) = path.strip_prefix("/test-pki/") {
+            match serve_test_pki(name) {
+                Some((ctype, bytes)) => ("200 OK", ctype, bytes),
+                None => ("404 Not Found", "text/plain", b"no such file\n".to_vec()),
+            }
+        } else {
+            ("200 OK", "text/html", PAGE.as_bytes().to_vec())
+        };
+    let response = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = tls.write_all(response.as_bytes()).await;
+    let _ = tls.write_all(&body).await;
+    let _ = tls.shutdown().await;
+    println!(
+        "served {} to {addr} [{}]",
+        escape_for_log(&path),
+        escape_for_log(&ua)
+    );
+}
+
+/// Make peer-supplied text safe for one log line. Every character outside printable ASCII
+/// (0x20-0x7E) becomes `\u{<hex>}` and the backslash becomes `\\`, so the text cannot carry
+/// line breaks or terminal escapes. A result longer than [`MAX_LOGGED_PEER_TEXT`] characters
+/// is cut there, never inside an escape, and ends with [`LOG_CUT_MARKER`].
+fn escape_for_log(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        let piece = match c {
+            '\\' => "\\\\".to_string(),
+            ' '..='~' => c.to_string(),
+            _ => format!("\\u{{{:x}}}", u32::from(c)),
+        };
+        // `out` holds only ASCII, so its length in bytes is its length in characters.
+        if out.len() + piece.len() > MAX_LOGGED_PEER_TEXT {
+            out.push_str(LOG_CUT_MARKER);
+            break;
+        }
+        out.push_str(&piece);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::serve_test_pki;
+    use std::time::{Duration, Instant};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::{
+        LOG_CUT_MARKER, MAX_LOGGED_PEER_TEXT, escape_for_log, load_or_issue_pki, serve,
+        serve_test_pki, tls_acceptor,
+    };
+    use crate::mtc;
 
     #[test]
     fn test_pki_routes_serve_public_files_only() {
@@ -150,5 +278,123 @@ mod tests {
         assert!(serve_test_pki("../demo-pki.bin").is_none());
         assert!(serve_test_pki("../../Cargo.toml").is_none());
         assert!(serve_test_pki("missing").is_none());
+    }
+
+    #[tokio::test]
+    async fn silent_connection_is_closed_when_the_time_limit_runs_out() {
+        let limit = Duration::from_millis(300);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tls_acceptor(mtc::issue()).unwrap();
+        let server = tokio::spawn(serve(listener, acceptor, 4, limit));
+
+        let started = Instant::now();
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(30), client.read(&mut byte))
+            .await
+            .expect("the server must close a silent connection when its time limit runs out");
+        assert!(
+            matches!(&read, Ok(0))
+                || matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset),
+            "expected the connection to be closed, got {read:?}"
+        );
+        assert!(started.elapsed() >= limit);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn second_connection_waits_until_the_first_has_ended() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tls_acceptor(mtc::issue()).unwrap();
+        let server = tokio::spawn(serve(listener, acceptor, 1, Duration::from_secs(60)));
+
+        // The first connection takes the only place and holds it by sending nothing.
+        let first = TcpStream::connect(addr).await.unwrap();
+        // The second sends bytes that are not TLS: once served, the server refuses the
+        // handshake and closes the connection, which ends the read below.
+        let mut second = TcpStream::connect(addr).await.unwrap();
+        second.write_all(b"not a TLS record\r\n\r\n").await.unwrap();
+        let mut buf = [0u8; 64];
+        let while_first_open =
+            tokio::time::timeout(Duration::from_secs(1), second.read(&mut buf)).await;
+        assert!(
+            while_first_open.is_err(),
+            "the second connection must not be served while the first is open"
+        );
+
+        drop(first);
+        let after_first_closed =
+            tokio::time::timeout(Duration::from_secs(30), second.read(&mut buf)).await;
+        assert!(
+            after_first_closed.is_ok(),
+            "the second connection must be served once the first has ended"
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn damaged_pki_file_is_an_error_and_left_unchanged() {
+        let dir = mtc::scratch_dir("damaged-pki");
+        let path_buf = dir.join(mtc::PKI_FILE);
+        let path = path_buf.to_str().expect("scratch path is UTF-8");
+        // A length prefix of 16 followed by only 7 bytes: a truncated file.
+        let damaged = b"\x10\x00\x00\x00damaged".to_vec();
+        std::fs::write(path, &damaged).unwrap();
+
+        let Err(err) = load_or_issue_pki(path, || -> mtc::DemoPki {
+            panic!("a damaged PKI file must not lead to a new PKI")
+        }) else {
+            panic!("a damaged PKI file must be an error");
+        };
+        assert!(
+            err.to_string().contains(path),
+            "error must name the file: {err}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), damaged);
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_pki_file_leads_to_a_new_pki() {
+        let dir = mtc::scratch_dir("missing-pki");
+        let path_buf = dir.join(mtc::PKI_FILE);
+        let path = path_buf.to_str().expect("scratch path is UTF-8");
+
+        let pki = load_or_issue_pki(path, mtc::placeholder_pki)
+            .unwrap_or_else(|e| panic!("a missing PKI file must lead to a new PKI: {e}"));
+        let written = mtc::load(path).expect("the new PKI is written to the file");
+        assert_eq!(written.leaf_key_pkcs8, pki.leaf_key_pkcs8);
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn peer_text_is_escaped_for_the_log() {
+        assert_eq!(escape_for_log("\u{1b}[31mred"), "\\u{1b}[31mred");
+        assert_eq!(escape_for_log("a\rb"), "a\\u{d}b");
+        assert_eq!(escape_for_log("a\u{2028}b"), "a\\u{2028}b");
+        assert_eq!(escape_for_log("a\\b"), "a\\\\b");
+    }
+
+    #[test]
+    fn long_peer_text_is_cut_with_a_marker() {
+        let at_limit = "a".repeat(MAX_LOGGED_PEER_TEXT);
+        assert_eq!(escape_for_log(&at_limit), at_limit);
+        let over_limit = "a".repeat(MAX_LOGGED_PEER_TEXT + 1);
+        assert_eq!(
+            escape_for_log(&over_limit),
+            format!("{at_limit}{LOG_CUT_MARKER}")
+        );
+        // An escape that does not fit is left out whole.
+        let escape_at_limit = format!("{}\u{1b}", "a".repeat(MAX_LOGGED_PEER_TEXT - 1));
+        assert_eq!(
+            escape_for_log(&escape_at_limit),
+            format!("{}{LOG_CUT_MARKER}", "a".repeat(MAX_LOGGED_PEER_TEXT - 1))
+        );
     }
 }
