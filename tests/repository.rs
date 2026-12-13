@@ -184,6 +184,20 @@ const WORKFLOWS: &[(&str, &[&str], &[&str])] = &[
         ],
     ),
     (
+        "test-httpserver.yml",
+        &[
+            "test-httpserver/**",
+            "src/**",
+            "Cargo.toml",
+            ".github/workflows/test-httpserver.yml",
+            ".gitea/workflows/test-httpserver.yml",
+        ],
+        &[
+            "cd test-httpserver && cargo clippy --all-targets --locked",
+            "cd test-httpserver && cargo test --locked --all-targets",
+        ],
+    ),
+    (
         "android-test.yml",
         &[
             "android-test/**",

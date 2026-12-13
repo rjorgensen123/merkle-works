@@ -41,3 +41,6 @@ GEMINI.md
 .agents/
 .agent/
 .cursor/
+
+# demo PKI with private keys, generated locally
+test-httpserver/demo-pki.bin

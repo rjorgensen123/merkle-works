@@ -1,0 +1,19 @@
+[package]
+name = "test-httpserver"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+description = "Test tools for merkle-works: a tiny HTTPS server presenting a Merkle Tree Certificate and a minimal client verifying it. Not published."
+publish = false
+
+[dependencies]
+# The crate under test, the repository root.
+merkle-works = { path = ".." }
+# Same pins as merkle-works / the family.
+krypto = "=0.10.0-rc4"
+rustls-pki-types = "1.15.1"
+# TLS for the demo transport, same provider choice as nettls (aws-lc-rs; ring stays out).
+rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs", "std", "logging", "tls12"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "macros"] }
