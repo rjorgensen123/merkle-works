@@ -44,3 +44,12 @@ GEMINI.md
 
 # demo PKI with private keys, generated locally
 test-httpserver/demo-pki.bin
+
+# Build artifacts and release binaries never belong in git.
+*.apk
+*.exe
+*.dll
+*.so
+android-test/releases/
+windows-client/target/
+test-httpserver/target/
