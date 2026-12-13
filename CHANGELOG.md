@@ -5,16 +5,6 @@ semantic versioning.
 
 > **Note:** before 1.0 the API can change between minor versions.
 
-## [0.1.0-rc2] — 2026-12-13
-
-### Notes
-
-- The crate is renamed to **merkle-works** (package `merkle-works`, library `merkle_works`);
-  an earlier 0.1.0 under the old name was removed from crates.io, and a 0.1.0-rc1 was
-  yanked. This release candidate supersedes both.
-- Published on crates.io as a **release candidate**, not a production release.
-- Experimental code: the API and the wire format follow a draft that is still moving.
-
 ## [Unreleased]
 
 ## [0.1.3-rc1] — 2026-12-13
@@ -24,6 +14,16 @@ semantic versioning.
 - Release candidate, not a production release. CI is split per area: the crate, the
   windows-client and the android-test each run their own tests when their paths change.
 
+
+## [0.1.0-rc2] — 2026-12-13
+
+### Notes
+
+- The crate is renamed to **merkle-works** (package `merkle-works`, library `merkle_works`);
+  an earlier 0.1.0 under the old name was removed from crates.io, and a 0.1.0-rc1 was
+  yanked. This release candidate supersedes both.
+- Published on crates.io as a **release candidate**, not a production release.
+- Experimental code: the API and the wire format follow a draft that is still moving.
 
 ## [0.1.0] — 2026-12-13
 
