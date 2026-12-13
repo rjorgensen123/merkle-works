@@ -32,7 +32,8 @@ semantic version independently of the root library crate.
   regard to ASCII case) and the current time must lie between `notBefore` and `notAfter`,
   both inclusive. Before, a certificate from the trusted log and cosigners was accepted
   for any host and also after it had expired, if the server held its key. A failing
-  check fails the TLS handshake with an error that names the check and the values.
+  check fails the TLS handshake with an error that names the check and, when the
+  certificate field could be read, the values.
 - The MTC parser and verifier in `src/mtc/` reject what the root library crate rejects;
   they were copied from it before it was made stricter, and accepted certificates it
   refuses. A DER length in the long form must be minimal. A trust anchor ID, as a cosigner

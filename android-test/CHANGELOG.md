@@ -13,9 +13,9 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
 - Once a server's MTC has verified against the trust anchors, the verifier also checks that
   the subject CN equals the server name (SNI) without regard to ASCII case, and that the
   current time lies between notBefore and notAfter, both inclusive; a certificate that fails
-  either check is rejected with an error naming the check and the values. Before, any
-  certificate from the same log and cosigners was accepted for any host, also an expired
-  one, when the peer held its key.
+  either check is rejected with an error naming the check and, when the certificate field
+  could be read, the values. Before, any certificate from the same log and cosigners was
+  accepted for any host, also an expired one, when the peer held its key.
 - `timeout_secs` is now a time limit for each request as a whole (the certificate probe,
   each bootstrap fetch and the main fetch), from the start of the TCP connect until the
   response has been read, instead of a limit on each socket operation, so a server that

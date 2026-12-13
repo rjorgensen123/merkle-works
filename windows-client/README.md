@@ -33,7 +33,8 @@ certificate `signatureAlgorithm`:
      else the target host), compared without regard to ASCII case.
   5. Checks that the current time lies between `notBefore` and `notAfter`, both
      inclusive. If this check or the one before fails, the TLS handshake fails with an
-     error that names the check and the values compared.
+     error that names the check and, when the certificate field could be read, the values
+     compared.
   6. If no MTC trust anchors were pre-configured and the server presents a demo cosigner
      under RFC 5612 PEN `32473.*` (or `--bootstrap-test-pki` is passed), fetches strictly
      `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` over HTTPS and verifies the

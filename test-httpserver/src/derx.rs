@@ -260,5 +260,24 @@ mod tests {
         assert_eq!(time_to_unix(0x17, "2é010100000Z".as_bytes()), None);
         assert_eq!(time_to_unix(0x17, b"26010100000aZ"), None);
         assert_eq!(time_to_unix(0x18, "20é0101000000Z".as_bytes()), None);
+        // Exactly 12 (UTCTime) or 14 (GeneralizedTime) digits and `Z`: no bytes after the
+        // `Z`, no other zone, no short form.
+        for (tag, field) in [
+            (0x17, &b"260101000000Z0"[..]),
+            (0x17, b"260101000000+0100"),
+            (0x17, b"260101000000+"),
+            (0x17, b"2601010000Z"),
+            (0x18, b"20260101000000Z0"),
+            (0x18, b"20260101000000+0100"),
+            (0x18, b"20260101000000+"),
+            (0x18, b"202601010000Z"),
+        ] {
+            assert_eq!(
+                time_to_unix(tag, field),
+                None,
+                "{}",
+                String::from_utf8_lossy(field)
+            );
+        }
     }
 }
