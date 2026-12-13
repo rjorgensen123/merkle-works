@@ -25,9 +25,11 @@ impl TrustAnchorId {
             return Err(MtcError::InvalidAnchor);
         }
         // The content octets of a relative OID: every subidentifier must be complete
-        // (no dangling continuation bit) and minimally encoded (no 0x80 group).
+        // (no dangling continuation bit) and minimally encoded, so its first octet is not
+        // 0x80 (X.690 8.19.2); later in a subidentifier 0x80 is a valid octet.
         for (i, &b) in bytes.iter().enumerate() {
-            if b & 0x80 != 0 && (i == bytes.len() - 1 || b == 0x80) {
+            let starts_subidentifier = i == 0 || bytes[i - 1] & 0x80 == 0;
+            if b & 0x80 != 0 && (i == bytes.len() - 1 || (b == 0x80 && starts_subidentifier)) {
                 return Err(MtcError::InvalidAnchor);
             }
         }
@@ -131,5 +133,27 @@ mod tests {
         assert!(TrustAnchorId::from_oid_dotted("a.b").is_err());
         assert!(TrustAnchorId::from_binary(&[]).is_err());
         assert!(TrustAnchorId::from_binary(&[0u8; 33]).is_err());
+    }
+
+    #[test]
+    fn octet_0x80_inside_a_subidentifier_accepted() {
+        let id = TrustAnchorId::from_binary(&[0x81, 0x80, 0x00]).unwrap();
+        assert_eq!(id.to_oid_dotted(), "16384");
+        let id = TrustAnchorId::from_binary(&[0x82, 0x80, 0x00, 0x01]).unwrap();
+        assert_eq!(id.to_oid_dotted(), "32768.1");
+        assert_eq!(
+            TrustAnchorId::from_oid_dotted("16384").unwrap().as_bytes(),
+            &[0x81, 0x80, 0x00]
+        );
+        assert_eq!(
+            TrustAnchorId::from_oid_dotted("32768.1")
+                .unwrap()
+                .as_bytes(),
+            &[0x82, 0x80, 0x00, 0x01]
+        );
+        // 0x80 as the first octet of a subidentifier, and a dangling continuation bit.
+        assert!(TrustAnchorId::from_binary(&[0x80, 0x01]).is_err());
+        assert!(TrustAnchorId::from_binary(&[0x01, 0x80, 0x01]).is_err());
+        assert!(TrustAnchorId::from_binary(&[0x81, 0x80]).is_err());
     }
 }

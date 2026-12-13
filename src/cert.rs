@@ -137,7 +137,7 @@ pub fn parse_mtc(cert_der: &[u8]) -> Result<ParsedMtc, MtcError> {
     }
     rest = r;
     let (alg_tlv, r) = der::read_tlv(rest)?;
-    if alg_tlv.tag != der::TAG_SEQUENCE || oid_of(alg_tlv.content)? != ID_ALG_MTC_PROOF_OID {
+    if !is_alg_mtc_proof(&alg_tlv) {
         return Err(MtcError::InvalidCertificate);
     }
     rest = r;
@@ -161,6 +161,11 @@ pub fn parse_mtc(cert_der: &[u8]) -> Result<ParsedMtc, MtcError> {
         if inner.tag != 0x02 || !irest.is_empty() {
             return Err(MtcError::InvalidCertificate);
         }
+        // DER omits the DEFAULT v1 (0), so a present version is v2 (1) or v3 (2), in one
+        // content octet.
+        if !matches!(inner.content, [1] | [2]) {
+            return Err(MtcError::Malformed);
+        }
         version = Some(der::tlv(der::TAG_CTX_0, tlv.content));
         tbs = r;
     }
@@ -171,7 +176,7 @@ pub fn parse_mtc(cert_der: &[u8]) -> Result<ParsedMtc, MtcError> {
     let serial = int_of(serial_tlv.content)?;
     tbs = r;
     let (tbs_alg, r) = der::read_tlv(tbs)?;
-    if tbs_alg.tag != der::TAG_SEQUENCE || oid_of(tbs_alg.content)? != ID_ALG_MTC_PROOF_OID {
+    if !is_alg_mtc_proof(&tbs_alg) {
         return Err(MtcError::InvalidCertificate);
     }
     tbs = r;
@@ -182,6 +187,7 @@ pub fn parse_mtc(cert_der: &[u8]) -> Result<ParsedMtc, MtcError> {
     let mut extensions_der = None;
     let mut issuer_unique_id = None;
     let mut subject_unique_id = None;
+    // The optional fields come in DER order: [1], [2], [3].
     while !tbs.is_empty() {
         let (tlv, r) = der::read_tlv(tbs)?;
         tbs = r;
@@ -196,11 +202,17 @@ pub fn parse_mtc(cert_der: &[u8]) -> Result<ParsedMtc, MtcError> {
                 if issuer_unique_id.is_some() {
                     return Err(MtcError::InvalidCertificate); // duplicate field
                 }
+                if subject_unique_id.is_some() || extensions_der.is_some() {
+                    return Err(MtcError::Malformed); // [1] after [2] or [3]
+                }
                 issuer_unique_id = Some(tlv.content.to_vec());
             }
             0x82 => {
                 if subject_unique_id.is_some() {
                     return Err(MtcError::InvalidCertificate); // duplicate field
+                }
+                if extensions_der.is_some() {
+                    return Err(MtcError::Malformed); // [2] after [3]
                 }
                 subject_unique_id = Some(tlv.content.to_vec());
             }
@@ -292,6 +304,12 @@ pub fn verify_standalone_mtc(
     cert_der: &[u8],
     anchors: &TrustAnchors,
 ) -> Result<VerifiedMtc, MtcError> {
+    // The fields of `TrustAnchors` are public, so the quorum rule of `TrustAnchors::new`
+    // is checked here as well: a quorum of 0 would accept a certificate without any
+    // cosignature.
+    if anchors.quorum == 0 || anchors.quorum > anchors.cosigners.len() {
+        return Err(MtcError::InvalidConfig);
+    }
     let parsed = parse_mtc(cert_der)?;
     let serial = parsed.serial;
     let log_number = (serial >> 48) as u16;
@@ -412,37 +430,11 @@ fn alg_mtc_proof_der() -> Vec<u8> {
     der::tlv(der::TAG_SEQUENCE, &der::tlv(0x06, &content))
 }
 
-/// Decode an AlgorithmIdentifier's content to its dotted OID.
-fn oid_of(alg_content: &[u8]) -> Result<String, MtcError> {
-    let (oid_tlv, rest) = der::read_tlv(alg_content)?;
-    if oid_tlv.tag != 0x06 || !rest.is_empty() || oid_tlv.content.is_empty() {
-        return Err(MtcError::Malformed); // an OID with zero content octets is invalid
-    }
-    Ok(oid_dotted(oid_tlv.content))
-}
-
-/// The dotted decimal of an ABSOLUTE OID from its content octets. The caller has
-/// validated that the content is non-empty and fully terminated (see `oid_of`).
-fn oid_dotted(content: &[u8]) -> String {
-    let mut subids = Vec::new();
-    let mut value = 0u64;
-    for &b in content {
-        value = (value << 7) | u64::from(b & 0x7f);
-        if b & 0x80 == 0 {
-            subids.push(value);
-            value = 0;
-        }
-    }
-    // The first subidentifier combines the first two arcs: 40 * arc0 + arc1, with
-    // arc0 capped at 2.
-    let first = subids.remove(0);
-    let arc0 = (first / 40).min(2);
-    let mut arcs = vec![arc0, first - arc0 * 40];
-    arcs.extend(subids);
-    arcs.iter()
-        .map(u64::to_string)
-        .collect::<Vec<_>>()
-        .join(".")
+/// Whether an AlgorithmIdentifier TLV is exactly the DER of `id-alg-mtcProof` with
+/// parameters omitted (§6.2). `der::read_tlv` accepts only minimal lengths, so the TLV
+/// re-encodes to the bytes it was read from, and the comparison is byte for byte.
+fn is_alg_mtc_proof(alg: &der::Tlv<'_>) -> bool {
+    der::tlv(alg.tag, alg.content) == alg_mtc_proof_der()
 }
 
 /// Encode a non-negative INTEGER's content octets (leading zero when the high bit is set).
@@ -464,17 +456,28 @@ fn int_der(mut value: u64) -> Vec<u8> {
 
 /// Decode an INTEGER's content octets to u64; fails on negative or overlong.
 fn int_of(content: &[u8]) -> Result<u64, MtcError> {
-    // DER INTEGER, minimal encoding, non-negative and fitting u64: at most 8 content
-    // octets (a 9th octet means a value >= 2^64 or a redundant leading zero). Draft §7.2
+    // DER INTEGER, non-negative and fitting u64: the content is not empty, and its first
+    // octet has the high bit clear. A leading zero octet is minimal only before an octet
+    // with the high bit set. The value fits u64 in at most 8 octets after that leading
+    // zero, so 9 content octets only with it (a value from 2^63 to 2^64-1). Draft §7.2
     // step 3 aborts on serials greater than 2^64-1.
-    if content.is_empty() || content.len() > 8 || content[0] & 0x80 != 0 {
-        return Err(MtcError::Malformed);
+    if content.is_empty() || content[0] & 0x80 != 0 {
+        return Err(MtcError::Malformed); // empty or negative
     }
-    if content.len() > 1 && content[0] == 0 {
-        return Err(MtcError::Malformed); // non-minimal INTEGER
+    let magnitude = if content.len() > 1 && content[0] == 0 {
+        if content[1] & 0x80 == 0 {
+            // non-minimal: a leading zero octet before an octet without the high bit
+            return Err(MtcError::Malformed);
+        }
+        &content[1..]
+    } else {
+        content
+    };
+    if magnitude.len() > 8 {
+        return Err(MtcError::Malformed); // value >= 2^64
     }
     let mut value = 0u64;
-    for &b in content {
+    for &b in magnitude {
         value = (value << 8) | u64::from(b);
     }
     Ok(value)
@@ -517,11 +520,18 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with_log_number(1)
+    }
+
+    /// The fixture, issued from log `log_number`: the serial and the log ID's last arc
+    /// carry that number.
+    fn fixture_with_log_number(log_number: u16) -> Fixture {
         let mut tree = MerkleTree::new();
         let (cosigner_key, cosigner_pub) = krypto::sign::mldsa65_keypair().unwrap();
         let ca_id = TrustAnchorId::from_oid_dotted("32473.100").unwrap();
         let log_id =
-            TrustAnchorId::from_oid_dotted(&format!("{}.0.1", ca_id.to_oid_dotted())).unwrap();
+            TrustAnchorId::from_oid_dotted(&format!("{}.0.{log_number}", ca_id.to_oid_dotted()))
+                .unwrap();
         let cosigner_id = TrustAnchorId::from_oid_dotted("32473.1").unwrap();
 
         // The subjectPublicKeyInfo, shared by the log entry (hashed) and the certificate.
@@ -581,7 +591,7 @@ mod tests {
         };
         let sig = sign_mldsa65(&cosigner_key, &subtree).unwrap();
         let params = MtcCertParams {
-            log_number: 1,
+            log_number,
             index,
             issuer_der: dn("Test MTC CA"),
             validity_der: validity(),
@@ -669,7 +679,7 @@ mod tests {
 
     #[test]
     fn empty_oid_in_alg_is_rejected_not_panic() {
-        // sak-0017 regression: a certificate whose signatureAlgorithm carries an empty
+        // A certificate whose signatureAlgorithm carries an empty
         // OID (06 00) must be a clean error, never a panic.
         let blob: &[u8] = &[
             0x30, 0x09, 0x30, 0x00, 0x30, 0x02, 0x06, 0x00, 0x03, 0x01, 0x00,
@@ -694,7 +704,7 @@ mod tests {
 
     #[test]
     fn oversized_or_nonminimal_serial_rejected() {
-        // sak-0026 regression: 9 content octets (value >= 2^64) and non-minimal INTEGERs
+        // 9 content octets (value >= 2^64) and non-minimal INTEGERs
         // must fail, not truncate.
         let nine = [0x01u8, 0, 0, 0, 0, 0, 0, 0x05, 0x2a];
         assert!(int_of(&nine).is_err());
@@ -705,7 +715,7 @@ mod tests {
 
     #[test]
     fn log_number_zero_rejected_in_verify_and_build() {
-        // sak-0027: draft §7.2 step 5 — log_number 0 aborts. Rebuild a well-formed MTC
+        // Draft §7.2 step 5 — log_number 0 aborts. Rebuild a well-formed MTC
         // from the fixture's parsed parts, but with serialNumber = 5 (log_number 0).
         let f = fixture();
         let parsed = parse_mtc(f.cert.as_ref()).unwrap();
@@ -747,7 +757,7 @@ mod tests {
             cosignatures: vec![],
         };
         assert!(build_standalone_cert(&params).is_err());
-        // sak-0028: index outside the subtree is refused at build time
+        // Index outside the subtree is refused at build time
         params.log_number = 1;
         params.subtree_end = 0; // now index 0 is not < end
         assert!(build_standalone_cert(&params).is_err());
@@ -755,10 +765,10 @@ mod tests {
 
     #[test]
     fn unique_ids_are_carried_into_the_log_entry() {
-        // sak-0019: issuerUniqueID/subjectUniqueID in the certificate are part of the
+        // The issuerUniqueID/subjectUniqueID in the certificate are part of the
         // reconstructed log entry, so a cert with uniqueIDs verifies only if the logged
-        // entry had the same ones. Here: build fixture, re-issue with uniqueIDs in both
-        // the entry and the cert, expect Ok; and a cert with an extra uniqueID must fail.
+        // entry had the same ones. Here: the fixture cert has no uniqueIDs; parse gives
+        // both fields as None, and the cert verifies.
         let f = fixture();
         // The fixture cert has no uniqueIDs; parse must carry the fields through as None,
         // and verify still succeeds (regression for the fields being dropped silently).
@@ -769,7 +779,7 @@ mod tests {
 
     #[test]
     fn invalid_trusted_cosignature_does_not_abort_when_quorum_met() {
-        // sak-0020: two trusted cosigners, one valid + one garbage cosignature: quorum 1
+        // Two trusted cosigners, one valid + one garbage cosignature: quorum 1
         // verifies (garbage simply does not count), quorum 2 fails with QuorumNotMet.
         let spki_der = {
             let alg = der::tlv(
@@ -872,7 +882,7 @@ mod tests {
 
     #[test]
     fn no_trusted_cosigner_id_yields_untrusted_cosigner() {
-        // sak-0038: a proof whose cosignatures all carry unknown IDs -> UntrustedCosigner.
+        // A proof whose cosignatures all carry unknown IDs -> UntrustedCosigner.
         let f = fixture();
         let mut p = parse_mtc(f.cert.as_ref()).unwrap().proof;
         p.signatures.clear();
@@ -907,7 +917,7 @@ mod tests {
 
     #[test]
     fn misaligned_subtree_rejected() {
-        // sak-0044: [1, 3) is not a valid subtree (1 is not a multiple of BIT_CEIL(2)=2).
+        // [1, 3) is not a valid subtree (1 is not a multiple of BIT_CEIL(2)=2).
         assert!(!is_valid_subtree(1, 3, u64::MAX));
         assert!(is_valid_subtree(0, 2, u64::MAX));
         assert!(is_valid_subtree(2, 4, u64::MAX));
@@ -926,5 +936,182 @@ mod tests {
             .expect("alg OID present");
         der_bytes[at + needle.len() - 1] = 0x44;
         assert!(parse_mtc(&der_bytes).is_err());
+    }
+
+    /// A certificate re-encoded from parsed parts, with the given `[0]` version TLV (empty
+    /// for none), TBS signature algorithm, optional TBS fields after the
+    /// subjectPublicKeyInfo, and outer signatureAlgorithm.
+    fn rebuild_cert(
+        parsed: &ParsedMtc,
+        version: &[u8],
+        tbs_alg: &[u8],
+        optional_fields: &[u8],
+        outer_alg: &[u8],
+    ) -> Vec<u8> {
+        let mut tbs = version.to_vec();
+        tbs.extend_from_slice(&der::tlv(0x02, &int_der(parsed.serial)));
+        tbs.extend_from_slice(tbs_alg);
+        tbs.extend_from_slice(&parsed.issuer_der);
+        tbs.extend_from_slice(&parsed.validity_der);
+        tbs.extend_from_slice(&parsed.subject_der);
+        tbs.extend_from_slice(&parsed.spki_der);
+        tbs.extend_from_slice(optional_fields);
+        let mut cert = der::tlv(der::TAG_SEQUENCE, &tbs);
+        cert.extend_from_slice(outer_alg);
+        let mut bit = vec![0x00];
+        bit.extend_from_slice(&parsed.proof.encode().unwrap());
+        cert.extend_from_slice(&der::tlv(0x03, &bit));
+        der::tlv(der::TAG_SEQUENCE, &cert)
+    }
+
+    const VERSION_V3: [u8; 5] = [0xa0, 0x03, 0x02, 0x01, 0x02];
+
+    #[test]
+    fn unterminated_oid_in_alg_is_rejected_not_panic() {
+        // OID content 80 and 81 82: no octet ends a subidentifier.
+        let blobs: [&[u8]; 2] = [
+            &[0x30, 0x07, 0x30, 0x00, 0x30, 0x03, 0x06, 0x01, 0x80],
+            &[0x30, 0x08, 0x30, 0x00, 0x30, 0x04, 0x06, 0x02, 0x81, 0x82],
+        ];
+        let anchors = TrustAnchors::new(
+            TrustAnchorId::from_oid_dotted("32473.100.0.1").unwrap(),
+            vec![TrustedCosigner {
+                id: TrustAnchorId::from_oid_dotted("32473.1").unwrap(),
+                public_key: vec![0u8; 1952],
+            }],
+            1,
+        )
+        .unwrap();
+        for blob in blobs {
+            assert!(matches!(parse_mtc(blob), Err(MtcError::InvalidCertificate)));
+            assert!(matches!(
+                verify_standalone_mtc(blob, &anchors),
+                Err(MtcError::InvalidCertificate)
+            ));
+        }
+    }
+
+    #[test]
+    fn non_der_alg_oid_rejected_in_both_positions() {
+        let f = fixture();
+        let parsed = parse_mtc(f.cert.as_ref()).unwrap();
+        let alg = alg_mtc_proof_der();
+        // The re-encoding with the DER algorithm is the fixture certificate itself.
+        assert_eq!(
+            rebuild_cert(&parsed, &VERSION_V3, &alg, &[], &alg),
+            f.cert.as_ref()
+        );
+        let non_der_oids: [&[u8]; 3] = [
+            // unterminated tail after the OID
+            &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x43, 0x80],
+            // non-minimal 0x80 group
+            &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x80, 0x43],
+            // subidentifier wider than 64 bits
+            &[
+                0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x06, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+                0x80, 0x80, 0x43,
+            ],
+        ];
+        for oid in non_der_oids {
+            let bad = der::tlv(der::TAG_SEQUENCE, &der::tlv(0x06, oid));
+            let outer = rebuild_cert(&parsed, &VERSION_V3, &alg, &[], &bad);
+            assert!(matches!(
+                parse_mtc(&outer),
+                Err(MtcError::InvalidCertificate)
+            ));
+            let tbs = rebuild_cert(&parsed, &VERSION_V3, &bad, &[], &alg);
+            assert!(matches!(parse_mtc(&tbs), Err(MtcError::InvalidCertificate)));
+        }
+    }
+
+    #[test]
+    fn quorum_out_of_range_in_struct_literal_rejected() {
+        let f = fixture();
+        let zero = TrustAnchors {
+            quorum: 0,
+            ..f.anchors.clone()
+        };
+        let above = TrustAnchors {
+            quorum: f.anchors.cosigners.len() + 1,
+            ..f.anchors.clone()
+        };
+        for anchors in [&zero, &above] {
+            assert!(matches!(
+                verify_standalone_mtc(f.cert.as_ref(), anchors),
+                Err(MtcError::InvalidConfig)
+            ));
+            // Checked before the certificate bytes are read.
+            assert!(matches!(
+                verify_standalone_mtc(&[], anchors),
+                Err(MtcError::InvalidConfig)
+            ));
+        }
+    }
+
+    #[test]
+    fn serial_from_2_pow_63_accepted() {
+        assert_eq!(
+            int_of(&[0x00, 0x80, 0, 0, 0, 0, 0, 0, 0]).unwrap(),
+            1u64 << 63
+        );
+        assert_eq!(
+            int_of(&[0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).unwrap(),
+            u64::MAX
+        );
+        // A leading 01 (value >= 2^64), and a leading 00 before an octet without the high
+        // bit (non-minimal).
+        assert!(int_of(&[0x01, 0x80, 0, 0, 0, 0, 0, 0, 0]).is_err());
+        assert!(int_of(&[0x00, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_err());
+        for log_number in [0x8000u16, 0xffff] {
+            let f = fixture_with_log_number(log_number);
+            let verified = verify_standalone_mtc(f.cert.as_ref(), &f.anchors).unwrap();
+            assert_eq!(verified.log_number, log_number);
+            assert_eq!(verified.serial, u64::from(log_number) << 48);
+        }
+    }
+
+    #[test]
+    fn serial_with_leading_zero_octet_below_9_octets_accepted() {
+        assert_eq!(int_of(&[0x00, 0x80]).unwrap(), 128);
+        assert!(int_of(&[0x00, 0x7f]).is_err());
+        for log_number in [0x80u16, 0xff] {
+            let f = fixture_with_log_number(log_number);
+            let verified = verify_standalone_mtc(f.cert.as_ref(), &f.anchors).unwrap();
+            assert_eq!(verified.log_number, log_number);
+            assert_eq!(verified.serial, u64::from(log_number) << 48);
+        }
+    }
+
+    #[test]
+    fn tbs_optional_fields_out_of_der_order_rejected() {
+        let f = fixture();
+        let parsed = parse_mtc(f.cert.as_ref()).unwrap();
+        let alg = alg_mtc_proof_der();
+        let issuer_uid = der::tlv(0x81, &[0x00, 0x01]);
+        let subject_uid = der::tlv(0x82, &[0x00, 0x02]);
+        let extensions = der::tlv(der::TAG_CTX_3, &der::tlv(der::TAG_SEQUENCE, &[]));
+        let in_order = [&issuer_uid[..], &subject_uid[..], &extensions[..]].concat();
+        let cert = rebuild_cert(&parsed, &VERSION_V3, &alg, &in_order, &alg);
+        assert!(parse_mtc(&cert).is_ok());
+        // [3] before [1].
+        let out_of_order = [&extensions[..], &issuer_uid[..]].concat();
+        let cert = rebuild_cert(&parsed, &VERSION_V3, &alg, &out_of_order, &alg);
+        assert!(matches!(parse_mtc(&cert), Err(MtcError::Malformed)));
+    }
+
+    #[test]
+    fn tbs_version_other_than_v2_or_v3_rejected() {
+        let f = fixture();
+        let parsed = parse_mtc(f.cert.as_ref()).unwrap();
+        let alg = alg_mtc_proof_der();
+        let bad_versions: [&[u8]; 3] = [
+            &[0xa0, 0x02, 0x02, 0x00],             // empty INTEGER
+            &[0xa0, 0x04, 0x02, 0x02, 0x00, 0x02], // non-minimal INTEGER
+            &[0xa0, 0x03, 0x02, 0x01, 0x00],       // explicit DEFAULT v1
+        ];
+        for version in bad_versions {
+            let cert = rebuild_cert(&parsed, version, &alg, &[], &alg);
+            assert!(matches!(parse_mtc(&cert), Err(MtcError::Malformed)));
+        }
     }
 }

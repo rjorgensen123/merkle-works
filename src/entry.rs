@@ -185,6 +185,11 @@ impl TbsCertificateLogEntry {
             if inner.tag != 0x02 || !irest.is_empty() {
                 return Err(MtcError::Malformed);
             }
+            // DER omits the DEFAULT v1 (0), so a present version is v2 (1) or v3 (2), in
+            // one content octet.
+            if !matches!(inner.content, [1] | [2]) {
+                return Err(MtcError::Malformed);
+            }
             version = Some(der::tlv(der::TAG_CTX_0, tlv.content));
             rest = r;
         }
@@ -204,6 +209,7 @@ impl TbsCertificateLogEntry {
         let mut issuer_unique_id = None;
         let mut subject_unique_id = None;
         let mut extensions = None;
+        // The optional fields come in DER order: [1], [2], [3].
         while !rest.is_empty() {
             let (tlv, r) = der::read_tlv(rest)?;
             rest = r;
@@ -212,11 +218,17 @@ impl TbsCertificateLogEntry {
                     if issuer_unique_id.is_some() {
                         return Err(MtcError::Malformed); // duplicate field
                     }
+                    if subject_unique_id.is_some() || extensions.is_some() {
+                        return Err(MtcError::Malformed); // [1] after [2] or [3]
+                    }
                     issuer_unique_id = Some(tlv.content.to_vec());
                 }
                 der::TAG_CTX_2_IMPLICIT => {
                     if subject_unique_id.is_some() {
                         return Err(MtcError::Malformed); // duplicate field
+                    }
+                    if extensions.is_some() {
+                        return Err(MtcError::Malformed); // [2] after [3]
                     }
                     subject_unique_id = Some(tlv.content.to_vec());
                 }
@@ -351,5 +363,51 @@ mod tests {
         let back = TbsCertificateLogEntry::decode(&data).unwrap();
         assert_eq!(back, tbs);
         assert_eq!(back.subject_public_key_info_hash, vec![7u8; 32]);
+    }
+
+    fn minimal_tbs(version: Option<Vec<u8>>) -> TbsCertificateLogEntry {
+        TbsCertificateLogEntry {
+            version,
+            issuer: der::tlv(der::TAG_SEQUENCE, b"issuer"),
+            validity: der::tlv(der::TAG_SEQUENCE, b"valid"),
+            subject: der::tlv(der::TAG_SEQUENCE, b"subject"),
+            subject_public_key_algorithm: der::tlv(der::TAG_SEQUENCE, b"alg"),
+            subject_public_key_info_hash: vec![7u8; 32],
+            issuer_unique_id: None,
+            subject_unique_id: None,
+            extensions: None,
+        }
+    }
+
+    #[test]
+    fn optional_fields_out_of_der_order_rejected() {
+        // [3] before [1].
+        let mut data = minimal_tbs(None).encode();
+        data.extend_from_slice(&der::tlv(der::TAG_CTX_3, b"ext"));
+        data.extend_from_slice(&der::tlv(der::TAG_CTX_1_IMPLICIT, b"uid"));
+        assert_eq!(
+            TbsCertificateLogEntry::decode(&data),
+            Err(MtcError::Malformed)
+        );
+    }
+
+    #[test]
+    fn version_other_than_v2_or_v3_rejected() {
+        let bad_versions: [&[u8]; 3] = [
+            &[0xa0, 0x02, 0x02, 0x00],             // empty INTEGER
+            &[0xa0, 0x04, 0x02, 0x02, 0x00, 0x02], // non-minimal INTEGER
+            &[0xa0, 0x03, 0x02, 0x01, 0x00],       // explicit DEFAULT v1
+        ];
+        for v in bad_versions {
+            let data = minimal_tbs(Some(v.to_vec())).encode();
+            assert_eq!(
+                TbsCertificateLogEntry::decode(&data),
+                Err(MtcError::Malformed)
+            );
+        }
+        for v in [1u8, 2] {
+            let data = minimal_tbs(Some(vec![0xa0, 0x03, 0x02, 0x01, v])).encode();
+            assert!(TbsCertificateLogEntry::decode(&data).is_ok());
+        }
     }
 }

@@ -32,6 +32,40 @@ semantic versioning.
   characters with `...[cut]`. A peer can no longer put line breaks or terminal escape
   sequences into the log, or more than 200 escaped characters per field.
 
+### Fixed
+
+- `parse_mtc` and `verify_standalone_mtc` accept the `signatureAlgorithm` and the
+  TBSCertificate `signature` only when each is exactly the DER of `id-alg-mtcProof` with
+  parameters omitted, compared byte for byte, and return `MtcError::InvalidCertificate`
+  for anything else, as for a different algorithm. Before, the OID was decoded to a dotted
+  string: an OID in which no octet ends a subidentifier (for example `80`) made the parser
+  panic, and an unterminated tail, a non-minimal `0x80` group or a subidentifier wider than
+  64 bits was accepted.
+- `verify_standalone_mtc` returns `MtcError::InvalidConfig` when `TrustAnchors::quorum` is
+  0 or greater than the number of cosigners, the rule `TrustAnchors::new` applies, before
+  it reads the certificate. The fields of `TrustAnchors` are public, so a configuration
+  built without `new` could carry quorum 0, and a certificate without a valid cosignature
+  then verified.
+- `parse_mtc` and `verify_standalone_mtc` accept a serialNumber whose DER encoding begins
+  with a zero octet because the next octet has its high bit set, at every length up to nine
+  content octets. Before, every leading zero octet was rejected as non-minimal and every
+  content of more than eight octets as too large, so a certificate that
+  `build_standalone_cert` built with a log number from 0x80 to 0xFF or from 0x8000 to
+  0xFFFF did not parse. Values of 2^64 and above, negative values and non-minimal
+  encodings stay rejected.
+- `parse_mtc` and `TbsCertificateLogEntry::decode` accept the optional TBS fields only in
+  DER order (`[1]` issuerUniqueID, `[2]` subjectUniqueID, `[3]` extensions), and a present
+  `[0]` version only as an INTEGER of one content octet with the value 1 (v2) or 2 (v3).
+  Any other order, an empty or non-minimal version INTEGER, and an explicit v1 (0), the
+  DEFAULT that DER leaves out, are `MtcError::Malformed`. Before, both accepted the
+  optional fields in any order and any INTEGER as the version, so an encoding that is not
+  DER was accepted.
+- `TrustAnchorId::from_binary` rejects the octet `0x80` only as the first octet of a
+  subidentifier, where it marks a non-minimal encoding, and accepts it later in one. Before,
+  it rejected `0x80` at every position, so valid IDs such as `16384` (`81 80 00`) and
+  `32768.1` (`82 80 00 01`) were refused by `from_binary` and `from_oid_dotted`, and an
+  `MTCProof` carrying such a cosigner ID was rejected as `MtcError::Malformed`.
+
 ### Notes
 
 - The package is published on crates.io as **mtc-works** (library name stays `merkle_works`);
