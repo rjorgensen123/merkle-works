@@ -6,20 +6,27 @@ semantic version independently of the root library crate.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-13
+
 ### Added
 
-- `build.rs` auto-detects whether `../test-pki/` is present at build time so the crate
-  builds cleanly before `test-pki/` is merged and automatically embeds the fallback copy
-  once present.
+- HTTPS trust-anchor bootstrap for live connections: by default, fetches strictly
+  `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` from the target HTTPS server,
+  builds `TrustAnchors` (`log_id`, `cosigner_id`, `quorum`, and the 1952-byte ML-DSA-65
+  public key extracted from SPKI), and opens a verified TLS connection to verify the
+  server's standalone MTC against those anchors.
+- Strict allowlist and bounded HTTP/1.1 response parser rejecting any other `/test-pki/`
+  path, redirects, non-200 responses, and oversized payloads.
+- `build.rs` auto-detects whether `../test-pki/` is present at build time for offline
+  `--verify-cert` fallback.
 
 ### Changed
 
-- Updated `windows-client/Cargo.toml` metadata with repository URL
-  (`https://github.com/rjorgensen123/merkle-works`), author, and crate keywords/categories.
-- Expanded `windows-client/README.md` with verification steps, full CLI reference,
-  authorship, and license information.
-- Updated `windows-client/.gitignore` to ignore `*.exe` and `*.pdb` in addition to
-  `/target/`, `*.der`, and `*.pem`.
+- Live connections now bootstrap anchors over HTTPS by default instead of reading local
+  `test-pki/` files, while `--anchors-dir`, `--log-id`, `--cosigner`, and `--quorum`
+  still override the trust anchors manually.
+- Updated `windows-client/Cargo.toml` metadata (`https://github.com/rjorgensen123/merkle-works`),
+  `windows-client/README.md`, and `windows-client/.gitignore` (`*.exe`, `*.pdb`).
 
 ## [0.2.0] — 2026-12-13
 

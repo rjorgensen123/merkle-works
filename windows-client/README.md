@@ -47,31 +47,36 @@ cargo +stable-x86_64-pc-windows-gnu test --manifest-path windows-client/Cargo.to
 
 ## Usage
 
-By default, `mtc-client.exe` loads the repository's public demo trust anchors from
-[`../test-pki/`](../test-pki/) (`anchors.txt` and `cosigner-pub.der`), falling back to
-the copy embedded at build time, and performs full cryptographic verification:
+By default, `mtc-client.exe` bootstraps the server's public trust anchors over HTTPS by
+fetching strictly `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` (nothing else
+from `/test-pki/` is requested or accepted), builds `TrustAnchors` from them, and then
+opens a verified TLS connection to verify the server's standalone MTC and fetch the
+requested path:
 
 ```powershell
 .\target\release\mtc-client.exe https://mtc.test:18443
 ```
 
-Override any or all trust anchor parameters manually (dotted OID or hex trust anchor
-IDs):
+Override trust anchors locally via `--anchors-dir` or explicit `--log-id`, `--cosigner`,
+and `--quorum` flags (dotted OID or hex trust anchor IDs):
 
 ```powershell
+.\target\release\mtc-client.exe https://mtc.test:18443 --anchors-dir ..\test-pki
 .\target\release\mtc-client.exe https://mtc.test:18443 `
   --log-id 32473.100.0.1 `
   --cosigner 32473.1=..\test-pki\cosigner-pub.der `
   --quorum 1
 ```
 
-Inspect a server's MTC without verifying cosignatures against trusted keys:
+Inspect a server's MTC without bootstrapping or verifying cosignatures against trusted
+keys:
 
 ```powershell
 .\target\release\mtc-client.exe https://mtc.test:18443 --inspect
 ```
 
-Export a server's leaf certificate or verify an offline DER/PEM certificate file:
+Export a server's leaf certificate or verify an offline DER/PEM certificate file (offline
+mode loads `../test-pki/` or `--anchors-dir` / CLI flags):
 
 ```powershell
 .\target\release\mtc-client.exe https://mtc.test:18443 --dump-cert server.der
@@ -84,11 +89,11 @@ Export a server's leaf certificate or verify an offline DER/PEM certificate file
 |---|---|
 | `<URL\|host:port>` | Target HTTPS server (default port `443`, default path `/`) |
 | `--sni <name>` | Override TLS SNI and HTTP `Host` header |
-| `--anchors-dir <dir>` | Load `anchors.txt` and cosigner key from `<dir>` |
+| `--anchors-dir <dir>` | Load `anchors.txt` and cosigner key locally from `<dir>` instead of HTTPS bootstrap |
 | `--log-id <oid\|hex>` | Override issuance log trust anchor ID |
 | `--cosigner <oid\|hex>=<key>` | Override trusted ML-DSA-65 cosigner(s) (repeatable; raw 1952B, hex, or PEM/DER SPKI) |
 | `--quorum <n>` | Override required trusted cosignature count |
-| `--inspect` | Parse and evaluate Merkle proof without enforcing cosignatures |
+| `--inspect` | Parse and evaluate Merkle proof without bootstrapping or enforcing cosignatures |
 | `--dump-cert <path>` | Write the server's leaf certificate DER to `<path>` |
 | `--verify-cert <path>` | Offline verify or inspect a DER/PEM certificate file |
 | `--timeout <secs>` | Socket connect/read/write timeout (default: `10`) |
