@@ -28,8 +28,9 @@ mtc-linux-client demo 127.0.0.1:18443 --sni mtc.test
 
 # 2. Any internet host: reads the presented certificate. If it is an MTC, shows the
 #    proof (subtree range, inclusion proof, cosigners) and verifies cosignatures when
-#    the origin publishes anchors (same /test-pki/ allowlist); if not, falls back to
-#    the X.509 view automatically:
+#    the origin publishes anchors (same /test-pki/ allowlist); if not, verifies it as
+#    X.509 against the system root store, as mode 3 does (chain, server name, validity
+#    time), and shows the X.509 view:
 mtc-linux-client mtc www.cloudflare.com
 
 # 3. Plain certificate: HTTPS GET verified against the system root store, chain printed:

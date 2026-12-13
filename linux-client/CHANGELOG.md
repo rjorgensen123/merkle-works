@@ -15,6 +15,33 @@ independently of the root crate.
   limit fails with an error naming `--timeout`. A failure to set the socket timeout is no
   longer ignored: the socket read or write it was set for is not made, and fails with an
   error that says what failed.
+- In `mtc` mode, a certificate that is not an MTC is verified as X.509 by rustls's WebPKI
+  verifier against the system root store, as the `x509` mode verifies it: chain, server
+  name, validity time and the handshake signature. If that verification fails, the
+  connection fails with its error; if the system roots cannot be loaded, such a
+  certificate is rejected with an error that says so, while an MTC is not affected. After
+  a verified fallback the report prints `-> not an MTC: certificate chain VERIFIED against
+  the system root store`. Before, a certificate that was not an MTC was accepted with only
+  the handshake signature checked against its own key, so a peer with any self-made
+  certificate was accepted and its response printed. `demo` mode rejects a certificate
+  that is not an MTC, as before.
+
+### Fixed
+
+- The chunked-body decoder checks its arithmetic on the chunk size, and a size larger
+  than what remains of the response gives `chunked: truncated chunk`. Before, a chunk size
+  such as `ffffffffffffffff` or `fffffffffffffffe` made the client panic on an overflow or
+  a slice out of range.
+- The validity-time parser accepts a UTCTime only as 12 ASCII digits and a `Z`, and a
+  GeneralizedTime only as 14 ASCII digits and a `Z`, and rejects any other field as one
+  it cannot parse. Before, a time field holding a multi-byte character made the client
+  panic on a slice inside a character, before any signature was checked, and bytes after
+  the `Z` were ignored.
+- Text from the remote party is escaped before it is printed: the body preview and the
+  `anchors.txt` line quoted in a `bad line` error. Every character outside printable
+  ASCII becomes `\u{<hex>}` and the backslash becomes `\\`; the body preview keeps its
+  line feeds. Before, control characters and terminal escape sequences from the server
+  reached the terminal.
 
 ## [0.1.0] — 2026-12-13
 

@@ -9,7 +9,8 @@
 //!   (cosigner quorum), the subject CN against the SNI name, and the validity window.
 //! - `mtc`   — any host on the internet: reads the presented certificate; if it is an
 //!   MTC (id-alg-mtcProof) it parses and shows the proof and verifies cosignatures when
-//!   the origin publishes anchors; if not, falls back to the X.509 view.
+//!   the origin publishes anchors; if not, verifies it as X.509 against the system root
+//!   store as `x509` does (chain, server name, validity time), and shows the X.509 view.
 //! - `x509`  — plain certificate: HTTPS GET verified against the system root store,
 //!   printing the certificate chain.
 
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 use merkle_works::{
     MAX_SUBTREE_INDEX, ParsedMtc, TrustAnchorId, TrustAnchors, TrustedCosigner, VerifiedMtc,
 };
+use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -75,7 +77,8 @@ fn print_usage() {
          \x20        the demo certificate is issued for 'mtc.test', so use --sni mtc.test.\n\
          \x20 mtc    any internet host (default port 443): reads the presented cert;\n\
          \x20        if it is an MTC, shows the proof and verifies cosignatures when the\n\
-         \x20        origin publishes anchors; otherwise falls back to the x509 view.\n\
+         \x20        origin publishes anchors; otherwise verifies it as x509 does,\n\
+         \x20        against the system roots, and shows the x509 view.\n\
          \x20 x509   plain certificate: HTTPS GET verified against the system roots,\n\
          \x20        prints the certificate chain.\n\
          \n\
@@ -246,17 +249,20 @@ fn parse_validity(validity_der: &[u8]) -> Option<(u64, u64)> {
     Some((time_to_unix(t1, c1)?, time_to_unix(t2, c2)?))
 }
 
+/// UTCTime (`YYMMDDHHMMSSZ`) or GeneralizedTime (`YYYYMMDDHHMMSSZ`) as unix seconds. The
+/// digits are checked to be ASCII digits before they are sliced and parsed.
 fn time_to_unix(tag: u8, s: &[u8]) -> Option<u64> {
     let s = std::str::from_utf8(s).ok()?;
+    let all_digits = |digits: &[u8]| digits.iter().all(u8::is_ascii_digit);
     let (y, rest) = match tag {
-        0x17 if s.len() >= 13 && s.as_bytes()[12] == b'Z' => {
+        0x17 if s.len() == 13 && s.as_bytes()[12] == b'Z' && all_digits(&s.as_bytes()[..12]) => {
             let yy: u32 = s[..2].parse().ok()?;
             (
                 (if yy < 50 { 2000 + yy } else { 1900 + yy }) as i64,
                 &s[2..12],
             )
         }
-        0x18 if s.len() >= 15 && s.as_bytes()[14] == b'Z' => {
+        0x18 if s.len() == 15 && s.as_bytes()[14] == b'Z' && all_digits(&s.as_bytes()[..14]) => {
             (s[..4].parse::<i64>().ok()?, &s[4..14])
         }
         _ => return None,
@@ -297,6 +303,23 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Make text from the remote party safe to print. Every character outside printable ASCII
+/// (0x20-0x7E) becomes `\u{<hex>}` and the backslash becomes `\\`, so the text cannot carry
+/// control characters or terminal escapes. With `keep_line_feeds` a line feed stays a line
+/// feed.
+fn escape_remote_text(text: &str, keep_line_feeds: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ' '..='~' => out.push(c),
+            '\n' if keep_line_feeds => out.push(c),
+            _ => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+        }
+    }
+    out
+}
+
 fn parse_anchor_id(s: &str) -> Result<TrustAnchorId, String> {
     if let Some(bytes) = decode_hex(s) {
         return TrustAnchorId::from_binary(&bytes).map_err(|e| format!("bad hex anchor id: {e}"));
@@ -316,7 +339,7 @@ fn parse_anchors_txt(text: &str) -> Result<(TrustAnchorId, TrustAnchorId, usize)
         }
         let (k, v) = line
             .split_once('=')
-            .ok_or_else(|| format!("bad line: '{line}'"))?;
+            .ok_or_else(|| format!("bad line: '{}'", escape_remote_text(line, false)))?;
         match k.trim() {
             "log_id" => log_id = Some(parse_anchor_id(v.trim())?),
             "cosigner_id" => cosigner_id = Some(parse_anchor_id(v.trim())?),
@@ -523,14 +546,16 @@ fn decode_chunked_body(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, St
         if size == 0 {
             break;
         }
-        if input.len() < size + 2 {
-            return Err("chunked: truncated chunk".to_string());
-        }
+        // The chunk and its CRLF must fit in what remains; a size near `usize::MAX` does not.
+        let chunk_end = size
+            .checked_add(2)
+            .filter(|&end| end <= input.len())
+            .ok_or("chunked: truncated chunk")?;
         out.extend_from_slice(&input[..size]);
         if out.len() > max_bytes {
             return Err("chunked: body too large".to_string());
         }
-        input = &input[size + 2..];
+        input = &input[chunk_end..];
     }
     Ok(out)
 }
@@ -658,29 +683,71 @@ struct Report {
     verify_err: Option<String>,
     name_ok: Option<bool>,
     time_ok: Option<bool>,
+    /// A certificate that is not an MTC was verified as X.509 against the system roots.
+    x509_verified: bool,
+}
+
+/// What [`MtcVerifier`] does with a presented certificate that does not parse as an MTC.
+#[derive(Debug)]
+enum NonMtcPolicy {
+    /// Reject it (the `demo` mode).
+    Reject,
+    /// Verify it as X.509 with this WebPKI verifier over the system roots, as the `x509`
+    /// mode does: chain, server name, validity time and the handshake signature (the `mtc`
+    /// mode).
+    VerifyX509(Arc<WebPkiServerVerifier>),
+    /// Reject it, because the system roots cannot be used for this reason (the `mtc` mode
+    /// without a usable system root store).
+    NoSystemRoots(String),
+}
+
+impl NonMtcPolicy {
+    /// The `mtc` mode's policy over `roots`; `NoSystemRoots` when no WebPKI verifier can be
+    /// built from them (for example when there are none).
+    fn verify_x509_against(roots: RootCertStore) -> Self {
+        match WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(provider()))
+            .build()
+        {
+            Ok(webpki) => Self::VerifyX509(webpki),
+            Err(e) => Self::NoSystemRoots(format!("{e}")),
+        }
+    }
 }
 
 /// Verifies a presented certificate as a standalone MTC via mtc-works, plus the
 /// relying-party duties the draft leaves to the caller: name binding (subject CN vs
-/// SNI) and the validity window. A non-MTC certificate is accepted only when
-/// `require_mtc` is false (the `mtc` mode's x509 fallback).
+/// SNI) and the validity window. A certificate that is not an MTC is handled as
+/// `non_mtc` says.
 #[derive(Debug)]
 struct MtcVerifier {
     anchors: Option<TrustAnchors>,
     expect_name: Option<String>,
     check_time: bool,
-    require_mtc: bool,
+    non_mtc: NonMtcPolicy,
     algs: WebPkiSupportedAlgorithms,
     report: Arc<Mutex<Report>>,
+}
+
+impl MtcVerifier {
+    /// The WebPKI verifier for `cert` when it is not an MTC and `non_mtc` verifies such a
+    /// certificate as X.509; `None` otherwise.
+    fn x509_verifier_for(&self, cert: &CertificateDer<'_>) -> Option<&WebPkiServerVerifier> {
+        match &self.non_mtc {
+            NonMtcPolicy::VerifyX509(webpki) if merkle_works::parse_mtc(cert.as_ref()).is_err() => {
+                Some(webpki)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ServerCertVerifier for MtcVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         let der = end_entity.as_ref();
@@ -690,12 +757,26 @@ impl ServerCertVerifier for MtcVerifier {
             Ok(p) => p,
             Err(e) => {
                 rep.mtc_parse_err = Some(format!("{e}"));
-                if self.require_mtc {
-                    return Err(Error::General(format!(
+                return match &self.non_mtc {
+                    NonMtcPolicy::Reject => Err(Error::General(format!(
                         "not a Merkle Tree certificate: {e}"
-                    )));
-                }
-                return Ok(ServerCertVerified::assertion());
+                    ))),
+                    NonMtcPolicy::NoSystemRoots(reason) => Err(Error::General(format!(
+                        "not a Merkle Tree certificate ({e}), and it cannot be verified as \
+                         X.509 against the system root store: {reason}"
+                    ))),
+                    NonMtcPolicy::VerifyX509(webpki) => {
+                        let verified = webpki.verify_server_cert(
+                            end_entity,
+                            intermediates,
+                            server_name,
+                            ocsp_response,
+                            now,
+                        )?;
+                        rep.x509_verified = true;
+                        Ok(verified)
+                    }
+                };
             }
         };
         // Name binding: subject CN must match the SNI name.
@@ -754,7 +835,10 @@ impl ServerCertVerifier for MtcVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+        match self.x509_verifier_for(cert) {
+            Some(webpki) => webpki.verify_tls12_signature(message, cert, dss),
+            None => rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs),
+        }
     }
 
     fn verify_tls13_signature(
@@ -763,7 +847,10 @@ impl ServerCertVerifier for MtcVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+        match self.x509_verifier_for(cert) {
+            Some(webpki) => webpki.verify_tls13_signature(message, cert, dss),
+            None => rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs),
+        }
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -856,6 +943,23 @@ fn resolve_anchors(
     Ok((Some(a), "embedded test-pki/ copy".to_string()))
 }
 
+/// The system root store, for the `mtc` mode's X.509 verification of a certificate that is
+/// not an MTC; an error when it holds no usable root certificate.
+fn load_system_roots() -> Result<RootCertStore, String> {
+    let mut roots = RootCertStore::empty();
+    let res = rustls_native_certs::load_native_certs();
+    for c in res.certs {
+        let _ = roots.add(c);
+    }
+    if roots.is_empty() {
+        return Err(format!(
+            "no system root certificates ({} load errors)",
+            res.errors.len()
+        ));
+    }
+    Ok(roots)
+}
+
 fn drive_handshake(tls: &mut StreamOwned<ClientConnection, DeadlineStream>) -> Result<(), String> {
     let deadline = tls.sock.deadline;
     while tls.conn.is_handshaking() {
@@ -939,7 +1043,7 @@ fn print_body_preview(code: u16, body: &[u8]) {
     println!(
         "--- body (first {} bytes) ---\n{}",
         preview.len(),
-        String::from_utf8_lossy(preview)
+        escape_remote_text(&String::from_utf8_lossy(preview), true)
     );
 }
 
@@ -969,6 +1073,15 @@ fn run_mtc_like(args: &Args, require_mtc: bool, allow_bootstrap: bool) -> Result
     println!("Trust anchors       : {anchors_desc}");
 
     let algs = provider().signature_verification_algorithms;
+    // Missing system roots fail only a certificate that is not an MTC.
+    let non_mtc = if require_mtc {
+        NonMtcPolicy::Reject
+    } else {
+        match load_system_roots() {
+            Ok(roots) => NonMtcPolicy::verify_x509_against(roots),
+            Err(e) => NonMtcPolicy::NoSystemRoots(e),
+        }
+    };
     // One report shared between the verifier (written during the handshake) and the
     // printer (read after it).
     let report = Arc::new(Mutex::new(Report::default()));
@@ -980,7 +1093,7 @@ fn run_mtc_like(args: &Args, require_mtc: bool, allow_bootstrap: bool) -> Result
             Some(sni.clone())
         },
         check_time: !args.no_time_check,
-        require_mtc,
+        non_mtc,
         algs,
         report: Arc::clone(&report),
     });
@@ -990,13 +1103,16 @@ fn run_mtc_like(args: &Args, require_mtc: bool, allow_bootstrap: bool) -> Result
     // verifier's report populated.
     drive_handshake(&mut tls)?;
     print_tls_info(&tls);
-    let is_mtc = {
+    let (is_mtc, x509_verified) = {
         let rep = report.lock().unwrap();
         print_report(&rep);
-        rep.mtc.is_some()
+        (rep.mtc.is_some(), rep.x509_verified)
     };
     if !is_mtc {
-        println!("-> not an MTC: falling back to the X.509 view");
+        if !x509_verified {
+            return Err("the certificate is not an MTC and was not verified as X.509".to_string());
+        }
+        println!("-> not an MTC: certificate chain VERIFIED against the system root store");
         print_chain(&tls);
     }
     let (code, body) = http_get(&mut tls, &host_header, &path, 1024 * 1024)?;
@@ -1138,6 +1254,21 @@ mod tests {
     }
 
     #[test]
+    fn chunk_size_beyond_the_input_is_a_truncated_chunk() {
+        for body in [
+            &b"ffffffffffffffff\r\nX"[..],
+            b"ffffffffffffffff\r\n",
+            b"fffffffffffffffe\r\nX",
+            b"fffffffffffffffe\r\n",
+        ] {
+            assert_eq!(
+                decode_chunked_body(body, 1024),
+                Err("chunked: truncated chunk".to_string())
+            );
+        }
+    }
+
+    #[test]
     fn http_response_with_content_length() {
         let raw = b"HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\n\r\nnot found";
         let (code, body) = parse_http_response(raw, 1024).unwrap();
@@ -1195,6 +1326,14 @@ mod tests {
         val.extend_from_slice(&inner);
         let (nb, _) = parse_validity(&val).unwrap();
         assert_eq!(nb, 1893456000); // 2030-01-01
+    }
+
+    #[test]
+    fn time_field_with_a_non_digit_is_rejected() {
+        // 13 bytes: the `é` takes two bytes, so position 2 is inside a character.
+        assert_eq!(time_to_unix(0x17, "2é010100000Z".as_bytes()), None);
+        assert_eq!(time_to_unix(0x17, b"26010100000aZ"), None);
+        assert_eq!(time_to_unix(0x18, "20é0101000000Z".as_bytes()), None);
     }
 
     #[test]
@@ -1327,5 +1466,62 @@ mod tests {
         );
         assert!(elapsed < Duration::from_secs(5), "failed after {elapsed:?}");
         slow_server.join().unwrap();
+    }
+
+    #[test]
+    fn remote_text_is_escaped_before_it_is_printed() {
+        let text = "a\u{1b}[31mb\rc\u{9b}d\\e\nf";
+        assert_eq!(
+            escape_remote_text(text, true),
+            "a\\u{1b}[31mb\\u{d}c\\u{9b}d\\\\e\nf"
+        );
+        assert_eq!(
+            escape_remote_text(text, false),
+            "a\\u{1b}[31mb\\u{d}c\\u{9b}d\\\\e\\u{a}f"
+        );
+        assert_eq!(
+            parse_anchors_txt("\u{1b}[2J\n"),
+            Err("bad line: '\\u{1b}[2J'".to_string())
+        );
+    }
+
+    #[test]
+    fn certificate_that_is_not_an_mtc_is_not_accepted_unverified() {
+        let not_an_mtc = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+        let parse_err = merkle_works::parse_mtc(not_an_mtc.as_ref()).unwrap_err();
+        let server_name = server_name_of("example.test").unwrap();
+        let verifier = |non_mtc| MtcVerifier {
+            anchors: None,
+            expect_name: Some("example.test".to_string()),
+            check_time: true,
+            non_mtc,
+            algs: provider().signature_verification_algorithms,
+            report: Arc::new(Mutex::new(Report::default())),
+        };
+
+        // `mtc` mode with a root store that has no roots.
+        let mtc_mode = verifier(NonMtcPolicy::verify_x509_against(RootCertStore::empty()));
+        let err = mtc_mode
+            .verify_server_cert(&not_an_mtc, &[], &server_name, &[], UnixTime::now())
+            .unwrap_err();
+        let expected = format!(
+            "not a Merkle Tree certificate ({parse_err}), and it cannot be verified as X.509 \
+             against the system root store: "
+        );
+        assert!(
+            matches!(&err, Error::General(m) if m.starts_with(&expected)),
+            "{err:?}"
+        );
+        assert!(!mtc_mode.report.lock().unwrap().x509_verified);
+
+        // `demo` mode: the error it gives for a certificate that is not an MTC.
+        let demo_mode = verifier(NonMtcPolicy::Reject);
+        let err = demo_mode
+            .verify_server_cert(&not_an_mtc, &[], &server_name, &[], UnixTime::now())
+            .unwrap_err();
+        assert_eq!(
+            err,
+            Error::General(format!("not a Merkle Tree certificate: {parse_err}"))
+        );
     }
 }
