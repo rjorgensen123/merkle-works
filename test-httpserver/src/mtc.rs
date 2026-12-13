@@ -1,12 +1,21 @@
+#![allow(deprecated)] // krypto's P-256 helpers are deprecated in 0.10 but fine for a test leaf key
+
 //! The demo PKI: a tiny in-memory issuance log, one cosigner (ML-DSA-65 via krypto), and a
 //! standalone MTC for the server's P-256 leaf key — built entirely with merkle-works.
 
-#![allow(deprecated)] // krypto's P-256 helpers are deprecated in 0.10 but fine for a test leaf key
+// ┌────────────────────────────────────────────────────────────────────────────┐
+// │  SETTINGS — THIS IS THE ONLY THING YOU NORMALLY NEED TO CHANGE.            │
+// │  Set SERVER_NAME to the domain the certificate is for (e.g.               │
+// │  "www.jorgensen.no"), then run `cargo run -- issue` and `cargo run --     │
+// │  server`. The port lives in src/server.rs (BIND_ADDR).                     │
+// └────────────────────────────────────────────────────────────────────────────┘
+/// The domain the demo certificate is issued for (goes into the subject CN).
+pub const SERVER_NAME: &str = "mtc.test"; // ← CHANGE THIS to your domain, e.g. "www.jorgensen.no"
 
 use merkle_works::{
-    build_standalone_cert, sign_mldsa65, CosignedSubtree, Cosignature,
-    MtcCertParams, MtcLogEntry, MtcLogEntryType, TbsCertificateLogEntry, TrustAnchorId,
-    TrustAnchors, TrustedCosigner, MerkleTree,
+    Cosignature, CosignedSubtree, MerkleTree, MtcCertParams, MtcLogEntry, MtcLogEntryType,
+    TbsCertificateLogEntry, TrustAnchorId, TrustAnchors, TrustedCosigner, build_standalone_cert,
+    sign_mldsa65,
 };
 use rustls_pki_types::CertificateDer;
 
@@ -46,7 +55,10 @@ pub fn load(path: &str) -> std::io::Result<DemoPki> {
     let mut rest = data.as_slice();
     let get = |rest: &mut &[u8]| -> std::io::Result<Vec<u8>> {
         if rest.len() < 4 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short pki file"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short pki file",
+            ));
         }
         let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
         let (b, r) = rest[4..].split_at(len);
@@ -61,20 +73,27 @@ pub fn load(path: &str) -> std::io::Result<DemoPki> {
     let cosigner_id = TrustAnchorId::from_binary(&get(&mut rest)?)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     let cosigner_key_pkcs8 = get(&mut rest).unwrap_or_default(); // absent in older files
-    let anchors = TrustAnchors::new(log_id, vec![TrustedCosigner { id: cosigner_id, public_key: cosigner_pub }], 1)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let anchors = TrustAnchors::new(
+        log_id,
+        vec![TrustedCosigner {
+            id: cosigner_id,
+            public_key: cosigner_pub,
+        }],
+        1,
+    )
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     Ok(DemoPki {
         mtc_cert: CertificateDer::from(mtc_cert),
         leaf_key_pkcs8,
         cosigner_key_pkcs8,
         anchors,
-        server_name: "mtc.test",
+        server_name: SERVER_NAME,
     })
 }
 
 /// Issue the demo certificate: one log entry, one cosignature (quorum 1 of 1).
 pub fn issue() -> DemoPki {
-    let server_name = "mtc.test";
+    let server_name = SERVER_NAME;
     let ca_id = TrustAnchorId::from_oid_dotted("32473.100").unwrap();
     let log_id = TrustAnchorId::from_oid_dotted(&format!("{}.0.1", ca_id.to_oid_dotted())).unwrap();
     let cosigner_id = TrustAnchorId::from_oid_dotted("32473.1").unwrap();
@@ -141,18 +160,30 @@ pub fn issue() -> DemoPki {
         subtree_start: 0,
         subtree_end: n,
         inclusion_proof,
-        cosignatures: vec![Cosignature { cosigner_id: cosigner_id.clone(), signature }],
+        cosignatures: vec![Cosignature {
+            cosigner_id: cosigner_id.clone(),
+            signature,
+        }],
     };
     let mtc_cert = build_standalone_cert(&params).unwrap();
 
     let anchors = TrustAnchors::new(
         log_id,
-        vec![TrustedCosigner { id: cosigner_id, public_key: cosigner_pub }],
+        vec![TrustedCosigner {
+            id: cosigner_id,
+            public_key: cosigner_pub,
+        }],
         1,
     )
     .unwrap();
 
-    DemoPki { mtc_cert, leaf_key_pkcs8, cosigner_key_pkcs8, anchors, server_name }
+    DemoPki {
+        mtc_cert,
+        leaf_key_pkcs8,
+        cosigner_key_pkcs8,
+        anchors,
+        server_name,
+    }
 }
 
 /// Write the public half of this PKI (trust anchors + sample MTC) into a directory,
@@ -161,7 +192,10 @@ pub fn write_public(pki: &DemoPki, dir: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(format!("{dir}/mtc.der"), pki.mtc_cert.as_ref())?;
     // SPKI for ML-DSA-65 (id-ml-dsa-65 = 2.16.840.1.101.3.4.3.17), parameters absent.
-    let alg = derx::tlv(0x30, &derx::tlv(0x06, &derx::oid_content("2.16.840.1.101.3.4.3.17")));
+    let alg = derx::tlv(
+        0x30,
+        &derx::tlv(0x06, &derx::oid_content("2.16.840.1.101.3.4.3.17")),
+    );
     let mut bit = vec![0x00];
     bit.extend_from_slice(&pki.anchors.cosigners[0].public_key);
     let spki = derx::tlv(0x30, &[&alg[..], &derx::tlv(0x03, &bit)[..]].concat());
@@ -213,7 +247,10 @@ mod tests {
         let (_, other_pub) = krypto::sign::mldsa65_keypair().unwrap();
         let anchors = merkle_works::TrustAnchors::new(
             pki.anchors.log_id.clone(),
-            vec![merkle_works::TrustedCosigner { id: pki.anchors.cosigners[0].id.clone(), public_key: other_pub }],
+            vec![merkle_works::TrustedCosigner {
+                id: pki.anchors.cosigners[0].id.clone(),
+                public_key: other_pub,
+            }],
             1,
         )
         .unwrap();

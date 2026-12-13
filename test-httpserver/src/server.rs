@@ -1,6 +1,12 @@
 //! The tiny HTTPS server: TLS (rustls, aws-lc-rs provider like nettls) presenting the
 //! standalone MTC from `mtc.rs`, serving one simple page.
 
+// ┌────────────────────────────────────────────────────────────────────────────┐
+// │  SETTINGS — change BIND_ADDR if you want another port (443 needs root).    │
+// └────────────────────────────────────────────────────────────────────────────┘
+/// Where the server listens. "0.0.0.0:18443" = all interfaces, port 18443.
+pub const BIND_ADDR: &str = "0.0.0.0:18443"; // ← e.g. "0.0.0.0:443" for HTTPS
+
 use std::sync::Arc;
 
 use rustls_pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -34,8 +40,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_no_client_auth()
         .with_single_cert(vec![pki.mtc_cert.clone()], key)?;
     let acceptor = TlsAcceptor::from(Arc::new(config));
-    let listener = TcpListener::bind("0.0.0.0:18443").await?;
-    println!("serving https://0.0.0.0:18443/ (reachable on all interfaces) with a standalone MTC (leaf key P-256, cosigner ML-DSA-65)");
+    let listener = TcpListener::bind(BIND_ADDR).await?;
+    println!(
+        "serving https://{BIND_ADDR}/ (all interfaces) with a standalone MTC (leaf key P-256, cosigner ML-DSA-65)"
+    );
     loop {
         let (stream, addr) = listener.accept().await?;
         let acceptor = acceptor.clone();

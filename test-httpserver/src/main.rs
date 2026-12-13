@@ -14,8 +14,11 @@ mod server;
 fn issue_cmd() -> Result<(), Box<dyn std::error::Error>> {
     let pki = mtc::issue();
     mtc::save(&pki, mtc::PKI_FILE)?;
-    mtc::write_public(&pki, "../merkle-works/test-pki")?;
-    println!("issued demo PKI: {} (full) + ../merkle-works/test-pki/ (public)", mtc::PKI_FILE);
+    mtc::write_public(&pki, "../test-pki")?;
+    println!(
+        "issued demo PKI: {} (full) + ../test-pki/ (public)",
+        mtc::PKI_FILE
+    );
     Ok(())
 }
 

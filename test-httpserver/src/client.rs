@@ -73,9 +73,15 @@ fn verify_handshake_sig(
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // The client trusts what the server wrote to the demo PKI file (run the server first).
-    let pki = mtc::load(mtc::PKI_FILE)
-        .map_err(|e| format!("cannot read {}: {e} — run `test-httpserver server` first", mtc::PKI_FILE))?;
-    let verifier = Arc::new(MtcVerifier { anchors: pki.anchors.clone() });
+    let pki = mtc::load(mtc::PKI_FILE).map_err(|e| {
+        format!(
+            "cannot read {}: {e} — run `test-httpserver server` first",
+            mtc::PKI_FILE
+        )
+    })?;
+    let verifier = Arc::new(MtcVerifier {
+        anchors: pki.anchors.clone(),
+    });
     let provider = aws_lc_rs::default_provider();
     let config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -84,7 +90,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
 
-    let stream = TcpStream::connect("127.0.0.1:18443").await?;
+    let stream = TcpStream::connect(
+        crate::server::BIND_ADDR
+            .replace("0.0.0.0", "127.0.0.1")
+            .as_str(),
+    )
+    .await?;
     let name = ServerName::try_from(pki.server_name)?.to_owned();
     let mut tls = connector.connect(name, stream).await?;
     println!("TLS handshake done; server certificate is a verified MTC");
