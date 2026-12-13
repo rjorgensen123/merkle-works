@@ -6,6 +6,27 @@ semantic version independently of the root library crate.
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-13
+
+### Added
+
+- Hybrid certificate verification: connects directly first and inspects the leaf
+  certificate's `signatureAlgorithm` OID (`id-alg-mtcProof` vs. standard X.509).
+- Standard X.509 WebPKI verification via `rustls::client::WebPkiServerVerifier` backed by
+  Mozilla root CAs (`webpki-roots`), with optional `--ca-bundle <pem>` for additional
+  root CAs.
+- `--mtc-only` (fail closed if the server presents a standard X.509 certificate),
+  `--bootstrap-test-pki` (explicitly permit demo `/test-pki/` bootstrap for non-32473
+  MTCs), and `--full-body` (disable body preview truncation on large HTTP responses).
+
+### Changed
+
+- `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` bootstrap is no longer
+  attempted unconditionally before the initial TLS handshake. It runs only when the
+  server presents an `id-alg-mtcProof` certificate with no matching pre-configured anchor
+  and either a documentation/demo cosigner ID (RFC 5612 PEN `32473.*`) or
+  `--bootstrap-test-pki`.
+
 ## [0.3.0] — 2026-12-13
 
 ### Added

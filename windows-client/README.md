@@ -8,27 +8,36 @@ implementing `draft-ietf-plants-merkle-tree-certs-09`, part of
 - **License:** MIT or Apache-2.0, at your choice
 - **Implements:** `draft-ietf-plants-merkle-tree-certs-09` standalone MTC parsing,
   RFC 9162 Merkle inclusion proof evaluation, and ML-DSA-65 cosignature verification
-- **Crypto & TLS:** Pure Rust (`sha2`, `ml-dsa`, `rustls`, `rustls-rustcrypto`). While
-  the Linux library side builds on `krypto` and `nettls`, this client uses pure-Rust
-  crates so it builds and runs natively on Windows without POSIX APIs or a C/MSVC
-  toolchain
+- **Crypto & TLS:** Pure Rust (`sha2`, `ml-dsa`, `rustls`, `rustls-rustcrypto`,
+  `webpki-roots`). While the Linux library side builds on `krypto` and `nettls`, this
+  client uses pure-Rust crates so it builds and runs natively on Windows without POSIX
+  APIs or a C/MSVC toolchain
 - **Repository:** [https://github.com/rjorgensen123/merkle-works](https://github.com/rjorgensen123/merkle-works)
 - **Changes:** [`CHANGELOG.md`](CHANGELOG.md) (versioned independently of the root crate)
 
 ## What it verifies
 
-1. **TLS handshake signature:** Extracts `SubjectPublicKeyInfo` directly from the leaf
-   certificate and verifies the TLS 1.3/1.2 `CertificateVerify` signature (ECDSA,
-   Ed25519, RSA, or ML-DSA-65).
-2. **MTC structure (`id-alg-mtcProof`):** Checks OID `1.3.6.1.5.5.7.6.67` in both the
-   outer certificate and `TBSCertificate`, enforces the serial rule
-   `(log_number << 48) | index`, and decodes `MTCProof` with strict cosigner ordering.
-3. **Merkle inclusion proof:** Reconstructs `TBSCertificateLogEntry` and `MTCLogEntry`,
-   computes `SHA-256(0x00 || entry)`, and evaluates the RFC 9162 inclusion proof to the
-   subtree hash.
-4. **Cosignatures and quorum:** Encodes `CosignedSubtree` (`subtree/v1\n\0`, timestamp
-   `0`), verifies ML-DSA-65 cosignatures (FIPS 204 / RFC 9881) against trusted cosigner
-   keys, and enforces the configured quorum.
+The client connects directly and selects verification based on the server's leaf
+certificate `signatureAlgorithm`:
+
+- **Merkle Tree Certificate (`id-alg-mtcProof`, OID `1.3.6.1.5.5.7.6.67`):**
+  1. Verifies the TLS 1.3/1.2 `CertificateVerify` handshake signature directly against
+     the leaf `SubjectPublicKeyInfo` (ECDSA, Ed25519, RSA, or ML-DSA-65).
+  2. Checks `id-alg-mtcProof` in both outer certificate and `TBSCertificate`, enforces
+     the serial rule `(log_number << 48) | index`, and decodes `MTCProof` with strict
+     cosigner ordering.
+  3. Reconstructs `TBSCertificateLogEntry` and `MTCLogEntry`, evaluates the RFC 9162
+     SHA-256 Merkle inclusion proof to the subtree hash, verifies ML-DSA-65 cosignatures
+     over `CosignedSubtree` (`subtree/v1\n\0`, timestamp `0`), and enforces the quorum.
+  4. If no MTC trust anchors were pre-configured and the server presents a demo cosigner
+     under RFC 5612 PEN `32473.*` (or `--bootstrap-test-pki` is passed), fetches strictly
+     `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` over HTTPS and verifies the
+     MTC on a fresh TLS connection. Unknown non-demo MTC cosigners fail closed.
+- **Standard X.509 certificate (any other `signatureAlgorithm`):**
+  - Verifies the full certificate chain, validity period, hostname/SNI match, and TLS
+    handshake signature via `WebPkiServerVerifier` using Mozilla root CAs
+    (`webpki-roots`) plus any extra PEM roots supplied with `--ca-bundle`. (Rejected when
+    `--mtc-only` is set.)
 
 ## Building on Windows
 
@@ -47,20 +56,19 @@ cargo +stable-x86_64-pc-windows-gnu test --manifest-path windows-client/Cargo.to
 
 ## Usage
 
-By default, `mtc-client.exe` bootstraps the server's public trust anchors over HTTPS by
-fetching strictly `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` (nothing else
-from `/test-pki/` is requested or accepted), builds `TrustAnchors` from them, and then
-opens a verified TLS connection to verify the server's standalone MTC and fetch the
-requested path:
+Connect to any HTTPS server — standard X.509 sites are verified via WebPKI roots, while
+MTC servers are verified via configured anchors (or automatic demo bootstrap for PEN
+`32473.*` test servers):
 
 ```powershell
+.\target\release\mtc-client.exe https://www.cloudflare.com
 .\target\release\mtc-client.exe https://mtc.test:18443
 ```
 
-Override trust anchors locally via `--anchors-dir` or explicit `--log-id`, `--cosigner`,
-and `--quorum` flags (dotted OID or hex trust anchor IDs):
+Require an MTC (reject standard X.509) or supply MTC trust anchors manually:
 
 ```powershell
+.\target\release\mtc-client.exe https://mtc.test:18443 --mtc-only
 .\target\release\mtc-client.exe https://mtc.test:18443 --anchors-dir ..\test-pki
 .\target\release\mtc-client.exe https://mtc.test:18443 `
   --log-id 32473.100.0.1 `
@@ -68,15 +76,13 @@ and `--quorum` flags (dotted OID or hex trust anchor IDs):
   --quorum 1
 ```
 
-Inspect a server's MTC without bootstrapping or verifying cosignatures against trusted
-keys:
+Inspect a server's certificate (MTC or standard X.509) without enforcing trust anchors:
 
 ```powershell
 .\target\release\mtc-client.exe https://mtc.test:18443 --inspect
 ```
 
-Export a server's leaf certificate or verify an offline DER/PEM certificate file (offline
-mode loads `../test-pki/` or `--anchors-dir` / CLI flags):
+Export a server's leaf certificate or verify an offline DER/PEM MTC file:
 
 ```powershell
 .\target\release\mtc-client.exe https://mtc.test:18443 --dump-cert server.der
@@ -89,13 +95,17 @@ mode loads `../test-pki/` or `--anchors-dir` / CLI flags):
 |---|---|
 | `<URL\|host:port>` | Target HTTPS server (default port `443`, default path `/`) |
 | `--sni <name>` | Override TLS SNI and HTTP `Host` header |
-| `--anchors-dir <dir>` | Load `anchors.txt` and cosigner key locally from `<dir>` instead of HTTPS bootstrap |
-| `--log-id <oid\|hex>` | Override issuance log trust anchor ID |
+| `--anchors-dir <dir>` | Load MTC `anchors.txt` and cosigner key locally from `<dir>` |
+| `--ca-bundle <pem>` | Add extra X.509 root CA certificates (PEM) for standard X.509 |
+| `--log-id <oid\|hex>` | Override MTC issuance log trust anchor ID |
 | `--cosigner <oid\|hex>=<key>` | Override trusted ML-DSA-65 cosigner(s) (repeatable; raw 1952B, hex, or PEM/DER SPKI) |
 | `--quorum <n>` | Override required trusted cosignature count |
-| `--inspect` | Parse and evaluate Merkle proof without bootstrapping or enforcing cosignatures |
+| `--bootstrap-test-pki` | Allow fetching `/test-pki/{anchors.txt,cosigner-pub.der}` for unconfigured MTCs |
+| `--mtc-only` | Reject standard X.509 certificates (require `id-alg-mtcProof`) |
+| `--inspect` | Inspect MTC or standard X.509 without enforcing trust anchors |
+| `--full-body` | Print the full HTTP response body without preview truncation |
 | `--dump-cert <path>` | Write the server's leaf certificate DER to `<path>` |
-| `--verify-cert <path>` | Offline verify or inspect a DER/PEM certificate file |
+| `--verify-cert <path>` | Offline verify or inspect a DER/PEM MTC file |
 | `--timeout <secs>` | Socket connect/read/write timeout (default: `10`) |
 | `--insecure-skip-tls-sig` | Diagnostic flag to skip TLS `CertificateVerify` check |
 | `-V`, `--version` | Print client version and pinned draft revision |
