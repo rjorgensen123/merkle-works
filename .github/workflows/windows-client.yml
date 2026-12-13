@@ -38,6 +38,7 @@ jobs:
         run: |
           cd windows-client
           RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$RUST" ] || RUST=stable
           rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
           rustup default "$RUST"
 

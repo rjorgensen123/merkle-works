@@ -1,0 +1,120 @@
+//! The minimal client: TLS (rustls) with a custom verifier that checks the server's
+//! certificate as a standalone MTC via merkle-works, then does one HTTPS GET.
+
+use std::sync::Arc;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+use crate::{derx, mtc};
+
+/// Verifies the end-entity certificate as a standalone MTC against the demo trust anchors.
+#[derive(Debug)]
+struct MtcVerifier {
+    anchors: merkle_works::TrustAnchors,
+}
+
+impl ServerCertVerifier for MtcVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let v = merkle_works::verify_standalone_mtc(end_entity.as_ref(), &self.anchors)
+            .map_err(|e| Error::General(format!("MTC verification failed: {e}")))?;
+        println!(
+            "MTC verified: serial={} log_number={} index={} (cosigner quorum met)",
+            v.serial, v.log_number, v.index
+        );
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_handshake_sig(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_handshake_sig(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+    }
+}
+
+/// Verify the handshake signature (CertificateVerify) with the certificate's own public key,
+/// via rustls' webpki-backed helper.
+fn verify_handshake_sig(
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, Error> {
+    let algs = aws_lc_rs::default_provider().signature_verification_algorithms;
+    rustls::crypto::verify_tls13_signature(message, cert, dss, &algs)
+}
+
+pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // The client trusts what the server wrote to the demo PKI file (run the server first).
+    let pki = mtc::load(mtc::PKI_FILE).map_err(|e| {
+        format!(
+            "cannot read {}: {e} — run `test-httpserver server` first",
+            mtc::PKI_FILE
+        )
+    })?;
+    let verifier = Arc::new(MtcVerifier {
+        anchors: pki.anchors.clone(),
+    });
+    let provider = aws_lc_rs::default_provider();
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(config));
+
+    let stream = TcpStream::connect(
+        crate::server::BIND_ADDR
+            .replace("0.0.0.0", "127.0.0.1")
+            .as_str(),
+    )
+    .await?;
+    let name = ServerName::try_from(pki.server_name)?.to_owned();
+    let mut tls = connector.connect(name, stream).await?;
+    println!("TLS handshake done; server certificate is a verified MTC");
+
+    let request = format!(
+        "GET / HTTP/1.1\r\nhost: {}\r\nconnection: close\r\n\r\n",
+        pki.server_name
+    );
+    tls.write_all(request.as_bytes()).await?;
+    let mut response = Vec::new();
+    tls.read_to_end(&mut response).await?;
+    let text = String::from_utf8_lossy(&response);
+    println!("--- response ---\n{text}");
+    Ok(())
+}
+
+// Keep the derx helper referenced for the SPKI point extraction used in diagnostics.
+#[allow(dead_code)]
+fn spki_point_of(cert: &CertificateDer<'_>) -> Option<Vec<u8>> {
+    let parsed = merkle_works::parse_mtc(cert.as_ref()).ok()?;
+    derx::spki_point(&parsed.spki_der)
+}

@@ -65,6 +65,9 @@ a standalone MTC built with this crate, and a real client verifying it with
 the shipped public trust anchors — the same data external test clients fetch from this
 repository.
 
+[`test-httpserver/`](test-httpserver/) holds the live demo — a tiny HTTPS server presenting a
+standalone MTC plus a minimal verifying client (`cargo run -- server` / `client` inside it).
+
 [`DEVELOPMENT.md`](DEVELOPMENT.md) lists every gate.
 
 ## Reviews
