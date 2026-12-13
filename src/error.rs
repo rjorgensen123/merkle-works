@@ -15,7 +15,7 @@ pub enum MtcError {
     InvalidProof,
     /// A cosignature did not verify against the cosigner's public key.
     BadCosignature,
-    /// No trusted cosigner made the required cosignatures.
+    /// No cosignature in the proof carries a trusted cosigner ID.
     UntrustedCosigner,
     /// The trusted cosigners' quorum was not met.
     QuorumNotMet,
@@ -23,8 +23,10 @@ pub enum MtcError {
     InvalidCertificate,
     /// A trust anchor ID is not a valid relative OID or exceeds 32 bytes in binary form.
     InvalidAnchor,
-    /// The signature or hash algorithm named is not one this crate implements.
-    UnsupportedAlgorithm,
+    /// A static configuration is invalid (e.g. quorum 0 or above the cosigner count).
+    InvalidConfig,
+    /// Signing failed (key unusable or the crypto backend refused).
+    SigningFailed,
 }
 
 impl fmt::Display for MtcError {
@@ -37,7 +39,8 @@ impl fmt::Display for MtcError {
             Self::QuorumNotMet => "cosigner quorum not met",
             Self::InvalidCertificate => "invalid Merkle Tree certificate",
             Self::InvalidAnchor => "invalid trust anchor ID",
-            Self::UnsupportedAlgorithm => "unsupported algorithm",
+            Self::InvalidConfig => "invalid trust configuration",
+            Self::SigningFailed => "signing failed",
         };
         f.write_str(what)
     }

@@ -85,7 +85,9 @@ impl MtcProof {
     pub fn decode(bytes: &[u8]) -> Result<Self, MtcError> {
         let (ext_len, mut rest) = take_u16(bytes)?;
         let ext_len = ext_len as usize;
-        if rest.len() < ext_len + 2 + 6 + 6 + 2 + 3 {
+        // After the extensions blob the grammar needs 6 (start) + 6 (end) + 2 (proof
+        // length) + 3 (signatures length) = 17 bytes minimum.
+        if rest.len() < ext_len + 6 + 6 + 2 + 3 {
             return Err(MtcError::Malformed);
         }
         let (extensions, r) = rest.split_at(ext_len);
@@ -96,6 +98,9 @@ impl MtcProof {
         rest = r;
         let start = from_u48(start_bytes);
         let end = from_u48(end_bytes);
+        if end <= start {
+            return Err(MtcError::Malformed); // same rule as encode: an empty range proves nothing
+        }
         let (proof_len, r) = take_u16(rest)?;
         rest = r;
         let proof_len = proof_len as usize;
@@ -116,9 +121,6 @@ impl MtcProof {
         let mut sigs_rest = rest;
         let mut prev: Option<Vec<u8>> = None;
         while !sigs_rest.is_empty() {
-            if sigs_rest.is_empty() {
-                return Err(MtcError::Malformed);
-            }
             let id_len = sigs_rest[0] as usize;
             sigs_rest = &sigs_rest[1..];
             if sigs_rest.len() < id_len + 2 {
@@ -133,7 +135,8 @@ impl MtcProof {
             }
             let (sig, r) = sigs_rest.split_at(sig_len);
             sigs_rest = r;
-            let cosigner_id = TrustAnchorId::from_binary(id_bytes)?;
+            let cosigner_id =
+                TrustAnchorId::from_binary(id_bytes).map_err(|_| MtcError::Malformed)?;
             if let Some(p) = &prev
                 && !draft_order_less(p, id_bytes)
             {

@@ -36,7 +36,17 @@ pub struct CosignedSubtree {
 impl CosignedSubtree {
     /// Encode in TLS presentation language: label, cosigner_name<1..2^8-1>, timestamp
     /// (uint64), log_origin<1..2^8-1>, start (uint64), end (uint64), subtree_hash.
-    pub fn encode(&self) -> Vec<u8> {
+    /// Fails if either name is empty or longer than 255 bytes (the wire field is
+    /// `opaque name<1..2^8-1>`); a silent length truncation would make the signed message
+    /// ambiguous.
+    pub fn encode(&self) -> Result<Vec<u8>, MtcError> {
+        if self.cosigner_name.is_empty()
+            || self.cosigner_name.len() > u8::MAX as usize
+            || self.log_origin.is_empty()
+            || self.log_origin.len() > u8::MAX as usize
+        {
+            return Err(MtcError::Malformed);
+        }
         let mut out = Vec::new();
         out.extend_from_slice(COSIGN_LABEL);
         out.push(self.cosigner_name.len() as u8);
@@ -47,7 +57,7 @@ impl CosignedSubtree {
         out.extend_from_slice(&self.start.to_be_bytes());
         out.extend_from_slice(&self.end.to_be_bytes());
         out.extend_from_slice(&self.subtree_hash);
-        out
+        Ok(out)
     }
 }
 
@@ -65,7 +75,8 @@ pub fn sign_mldsa65(
     private_key: &krypto::SecretBuf,
     subtree: &CosignedSubtree,
 ) -> Result<Vec<u8>, MtcError> {
-    krypto::sign::mldsa65_sign(private_key, &subtree.encode()).map_err(|_| MtcError::BadCosignature)
+    let bytes = subtree.encode()?;
+    krypto::sign::mldsa65_sign(private_key, &bytes).map_err(|_| MtcError::SigningFailed)
 }
 
 /// Verify an ML-DSA-65 cosignature over a subtree against the cosigner's public key
@@ -75,7 +86,8 @@ pub fn verify_mldsa65(
     subtree: &CosignedSubtree,
     signature: &[u8],
 ) -> Result<(), MtcError> {
-    krypto::sign::mldsa65_verify(public_key, &subtree.encode(), signature)
+    let bytes = subtree.encode()?;
+    krypto::sign::mldsa65_verify(public_key, &bytes, signature)
         .map_err(|_| MtcError::BadCosignature)
 }
 

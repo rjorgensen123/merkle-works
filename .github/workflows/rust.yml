@@ -23,6 +23,7 @@ on:
       - "docs/API.md"
       - "docs/Usage.md"
       - "README.md"
+      - "test-pki/**"
       - ".github/workflows/**"
       - ".gitea/workflows/**"
   pull_request:
@@ -37,6 +38,7 @@ on:
       - "docs/API.md"
       - "docs/Usage.md"
       - "README.md"
+      - "test-pki/**"
       - ".github/workflows/**"
       - ".gitea/workflows/**"
 

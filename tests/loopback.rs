@@ -120,6 +120,139 @@ fn spki_p256(sec1_point: &[u8]) -> Vec<u8> {
     tlv(0x30, &c)
 }
 
+/// Read one TLV from the front; returns (tag, content, rest).
+fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    if input.len() < 2 {
+        return None;
+    }
+    let tag = input[0];
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    let first = input[1];
+    let (len, rest) = if first & 0x80 == 0 {
+        (first as usize, &input[2..])
+    } else {
+        let n = (first & 0x7f) as usize;
+        if n == 0 || n > 4 || input.len() < 2 + n {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + n] {
+            len = (len << 8) | b as usize;
+        }
+        (len, &input[2 + n..])
+    };
+    if rest.len() < len {
+        return None;
+    }
+    Some((tag, &rest[..len], &rest[len..]))
+}
+
+/// The first commonName (2.5.4.3) attribute value of a DER `Name`'s content octets.
+fn extract_cn(name_content: &[u8]) -> Option<String> {
+    let mut rest = name_content;
+    while let Some((tag, set, r)) = read_tlv(rest) {
+        if tag != 0x31 {
+            break;
+        }
+        rest = r;
+        let mut s = set;
+        while let Some((tag, atv, r)) = read_tlv(s) {
+            if tag != 0x30 {
+                break;
+            }
+            s = r;
+            if let Some((otag, oid, r2)) = read_tlv(atv)
+                && otag == 0x06
+                && oid == [0x55, 0x04, 0x03]
+                && let Some((vtag, val, _)) = read_tlv(r2)
+                && matches!(vtag, 0x0c | 0x13 | 0x14 | 0x16)
+            {
+                return String::from_utf8(val.to_vec()).ok();
+            }
+        }
+    }
+    None
+}
+
+/// notBefore/notAfter of a DER `Validity`'s content octets, as unix seconds.
+fn validity_times(validity_content: &[u8]) -> Option<(u64, u64)> {
+    let (t1, c1, r) = read_tlv(validity_content)?;
+    let (t2, c2, _) = read_tlv(r)?;
+    Some((time_to_unix(t1, c1)?, time_to_unix(t2, c2)?))
+}
+
+fn time_to_unix(tag: u8, s: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(s).ok()?;
+    let (y, rest) = match tag {
+        0x17 if s.len() >= 13 && s.as_bytes()[12] == b'Z' => {
+            let yy: u32 = s[..2].parse().ok()?;
+            (
+                (if yy < 50 { 2000 + yy } else { 1900 + yy }) as i64,
+                &s[2..12],
+            )
+        }
+        0x18 if s.len() >= 15 && s.as_bytes()[14] == b'Z' => {
+            (s[..4].parse::<i64>().ok()?, &s[4..14])
+        }
+        _ => return None,
+    };
+    let mo: i64 = rest[..2].parse().ok()?;
+    let d: i64 = rest[2..4].parse().ok()?;
+    let h: i64 = rest[4..6].parse().ok()?;
+    let mi: i64 = rest[6..8].parse().ok()?;
+    let sec: i64 = rest[8..10].parse().ok()?;
+    let days = days_from_civil(y, mo, d);
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + sec).ok()
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// (subject CN, notBefore, notAfter) of an X.509 certificate, parsed minimally.
+fn cert_cn_and_validity(cert_der: &[u8]) -> Option<(String, u64, u64)> {
+    let (tag, content, _) = read_tlv(cert_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tag, tbs, _) = read_tlv(content)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut rest = tbs;
+    if let Some((t, _, r)) = read_tlv(rest)
+        && t == 0xa0
+    {
+        rest = r; // [0] version
+    }
+    let (_, _, r) = read_tlv(rest)?; // serial
+    rest = r;
+    let (_, _, r) = read_tlv(rest)?; // signature algorithm
+    rest = r;
+    let (_, _, r) = read_tlv(rest)?; // issuer
+    rest = r;
+    let (vtag, vcontent, r) = read_tlv(rest)?; // validity
+    if vtag != 0x30 {
+        return None;
+    }
+    let (nb, na) = validity_times(vcontent)?;
+    let (stag, scontent, _) = read_tlv(r)?; // subject
+    if stag != 0x30 {
+        return None;
+    }
+    let cn = extract_cn(scontent)?;
+    Some((cn, nb, na))
+}
+
 // ── The demo PKI, built entirely with merkle-works ────────────────────────────
 
 struct DemoPki {
@@ -231,13 +364,34 @@ impl rustls::client::danger::ServerCertVerifier for MtcVerifier {
         &self,
         end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
+        server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp: &[u8],
-        _now: rustls::pki_types::UnixTime,
+        now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         let v = verify_standalone_mtc(end_entity.as_ref(), &self.anchors)
             .map_err(|e| rustls::Error::General(format!("MTC verification failed: {e}")))?;
         assert_eq!((v.log_number, v.index), (1, 0));
+        // The MTC proves the log binding and cosigner quorum; the relying party still has
+        // to bind the requested name and check the validity window (draft §7.2).
+        let (cn, not_before, not_after) = cert_cn_and_validity(end_entity.as_ref())
+            .ok_or_else(|| rustls::Error::General("MTC: cannot parse subject/validity".into()))?;
+        let dns = match server_name {
+            rustls::pki_types::ServerName::DnsName(d) => AsRef::<str>::as_ref(d),
+            _ => {
+                return Err(rustls::Error::General(
+                    "MTC: only DNS names supported".into(),
+                ));
+            }
+        };
+        assert!(
+            dns.eq_ignore_ascii_case(&cn),
+            "name mismatch: requested {dns}, certificate CN is {cn}"
+        );
+        let now_secs = now.as_secs();
+        assert!(
+            (not_before..=not_after).contains(&now_secs),
+            "certificate outside validity window [{not_before}, {not_after}], now {now_secs}"
+        );
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 

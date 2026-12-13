@@ -73,19 +73,35 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     return;
                 }
             };
-            // drain the request headers
+            // Drain the request headers, capped: an oversized header block gets a 431
+            // and the connection is closed instead of buffering without bound.
+            const MAX_HEADER_BYTES: usize = 16 * 1024;
             let mut buf = Vec::new();
             let mut tmp = [0u8; 1024];
+            let mut headers_done = false;
             loop {
                 match tls.read(&mut tmp).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         buf.extend_from_slice(&tmp[..n]);
                         if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            headers_done = true;
+                            break;
+                        }
+                        if buf.len() > MAX_HEADER_BYTES {
                             break;
                         }
                     }
                 }
+            }
+            if !headers_done {
+                if buf.len() > MAX_HEADER_BYTES {
+                    let resp = "HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                    println!("rejected oversized headers from {addr} (> {MAX_HEADER_BYTES} bytes)");
+                }
+                return; // client went away mid-headers
             }
             let ua = String::from_utf8_lossy(&buf)
                 .lines()

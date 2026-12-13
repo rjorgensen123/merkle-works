@@ -5,7 +5,8 @@
 //! The expected final hashes are quoted verbatim from the draft.
 
 use merkle_works::{
-    Hash, MerkleTree, evaluate_inclusion, is_valid_subtree, leaf_hash, verify_subtree_consistency,
+    Hash, MerkleTree, covering_subtrees, evaluate_inclusion, is_valid_subtree, leaf_hash,
+    verify_subtree_consistency,
 };
 use sha2::{Digest, Sha256};
 
@@ -20,26 +21,6 @@ fn tree_of(n: u64) -> MerkleTree {
 
 fn hex(h: &Hash) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Selecting two subtrees covering [start, end), draft §4.5.1.
-fn covering_subtrees(start: u64, end: u64) -> ((u64, u64), (u64, u64)) {
-    if end - start <= 1 {
-        return ((start, end), (end, end));
-    }
-    let last = end - 1;
-    let split = 63 - (start ^ last).leading_zeros(); // MSB where start and last differ
-    let mid = last & !((1u64 << split) - 1);
-    let low = start & ((1u64 << split) - 1);
-    let mut left_split = 0u32;
-    for b in (0..split).rev() {
-        if low & (1u64 << b) == 0 {
-            left_split = b + 1;
-            break;
-        }
-    }
-    let left_start = start & !((1u64 << left_split) - 1);
-    ((left_start, mid), (mid, end))
 }
 
 /// C.1.1: accumulated subtree hashes over all valid subtrees of D_end for end in 0..=130.
@@ -172,7 +153,7 @@ fn c_1_4_covering_subtrees() {
     let mut h = Sha256::new();
     for end in 0..=130u64 {
         for start in 0..=end {
-            let ((ls, le), (rs, re)) = covering_subtrees(start, end);
+            let [(ls, le), (rs, re)] = covering_subtrees(start, end);
             h.update(format!("[{ls}, {le}) [{rs}, {re})\n").as_bytes());
         }
     }
@@ -251,7 +232,7 @@ fn c_2_4_covering_examples() {
     for (s, e, left, right) in cases {
         assert_eq!(
             covering_subtrees(*s, *e),
-            (*left, *right),
+            [*left, *right],
             "covering [{s:#x}, {e:#x})"
         );
     }

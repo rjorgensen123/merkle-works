@@ -61,6 +61,12 @@ pub fn load(path: &str) -> std::io::Result<DemoPki> {
             ));
         }
         let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        if rest.len() < 4 + len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "truncated pki file",
+            ));
+        }
         let (b, r) = rest[4..].split_at(len);
         *rest = r;
         Ok(b.to_vec())
@@ -72,7 +78,12 @@ pub fn load(path: &str) -> std::io::Result<DemoPki> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     let cosigner_id = TrustAnchorId::from_binary(&get(&mut rest)?)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-    let cosigner_key_pkcs8 = get(&mut rest).unwrap_or_default(); // absent in older files
+    // Absent in older files; present-but-truncated is an error, not an empty key.
+    let cosigner_key_pkcs8 = if rest.is_empty() {
+        Vec::new()
+    } else {
+        get(&mut rest)?
+    };
     let anchors = TrustAnchors::new(
         log_id,
         vec![TrustedCosigner {
@@ -266,7 +277,7 @@ mod tests {
         // Corrupt the outer algorithm OID so it is no longer id-alg-mtcProof.
         // Find the first OID tag 0x06 after the TBS start and change its last arc byte.
         let pos = not_mtc.windows(2).position(|w| w == [0x06, 0x08]).unwrap();
-        not_mtc[pos + 1 + 7] = 0x42; // 67 -> 66: no longer id-alg-mtcProof
+        not_mtc[pos + 1 + 7] = 0x42; // last arc 67 -> 66: OID 1.3.6.1.5.5.7.66.67, not id-alg-mtcProof
         assert!(merkle_works::verify_standalone_mtc(&not_mtc, &pki.anchors).is_err());
     }
 }

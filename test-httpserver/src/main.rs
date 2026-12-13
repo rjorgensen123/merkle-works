@@ -1,8 +1,8 @@
 //! test-httpserver — tiny demo tools for merkle-works.
 //!
-//! `server` runs a HTTPS server on 127.0.0.1:8443 presenting a standalone Merkle Tree
-//! Certificate; `client` connects with a minimal TLS client that verifies that MTC via
-//! merkle-works and fetches one page.
+//! `server` runs a HTTPS server on [`server::BIND_ADDR`] (0.0.0.0:18443) presenting a
+//! standalone Merkle Tree Certificate; `client` connects with a minimal TLS client that
+//! verifies that MTC via merkle-works and fetches one page.
 
 mod client;
 mod derx;

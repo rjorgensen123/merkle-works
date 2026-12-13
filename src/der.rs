@@ -29,6 +29,11 @@ pub(crate) fn read_tlv(input: &[u8]) -> Result<(Tlv<'_>, &[u8]), MtcError> {
         if n == 0 || n > 4 || input.len() < 2 + n {
             return Err(MtcError::Malformed);
         }
+        // DER requires the minimal length encoding: no leading zero length octet, and a
+        // single length octet must only be used when the short form would not do.
+        if (n > 1 && input[2] == 0) || (n == 1 && input[2] < 0x80) {
+            return Err(MtcError::Malformed);
+        }
         let mut len = 0usize;
         for &b in &input[2..2 + n] {
             len = (len << 8) | b as usize;

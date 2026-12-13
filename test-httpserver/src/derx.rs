@@ -141,3 +141,107 @@ pub fn spki_point(spki_der: &[u8]) -> Option<Vec<u8>> {
     }
     Some(bcontent[1..].to_vec())
 }
+
+/// The first commonName (2.5.4.3) attribute value of a DER `Name`'s content octets.
+pub fn extract_cn(name_content: &[u8]) -> Option<String> {
+    let mut rest = name_content;
+    while let Some((tag, set, r)) = read_tlv(rest) {
+        if tag != 0x31 {
+            break;
+        }
+        rest = r;
+        let mut s = set;
+        while let Some((tag, atv, r)) = read_tlv(s) {
+            if tag != 0x30 {
+                break;
+            }
+            s = r;
+            if let Some((otag, oid, r2)) = read_tlv(atv)
+                && otag == 0x06
+                && oid == [0x55, 0x04, 0x03]
+                && let Some((vtag, val, _)) = read_tlv(r2)
+                && matches!(vtag, 0x0c | 0x13 | 0x14 | 0x16)
+            {
+                return String::from_utf8(val.to_vec()).ok();
+            }
+        }
+    }
+    None
+}
+
+/// notBefore/notAfter of a DER `Validity`'s content octets, as unix seconds.
+pub fn validity_times(validity_content: &[u8]) -> Option<(u64, u64)> {
+    let (t1, c1, r) = read_tlv(validity_content)?;
+    let (t2, c2, _) = read_tlv(r)?;
+    Some((time_to_unix(t1, c1)?, time_to_unix(t2, c2)?))
+}
+
+fn time_to_unix(tag: u8, s: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(s).ok()?;
+    let (y, rest) = match tag {
+        0x17 if s.len() >= 13 && s.as_bytes()[12] == b'Z' => {
+            let yy: u32 = s[..2].parse().ok()?;
+            (
+                (if yy < 50 { 2000 + yy } else { 1900 + yy }) as i64,
+                &s[2..12],
+            )
+        }
+        0x18 if s.len() >= 15 && s.as_bytes()[14] == b'Z' => {
+            (s[..4].parse::<i64>().ok()?, &s[4..14])
+        }
+        _ => return None,
+    };
+    let mo: i64 = rest[..2].parse().ok()?;
+    let d: i64 = rest[2..4].parse().ok()?;
+    let h: i64 = rest[4..6].parse().ok()?;
+    let mi: i64 = rest[6..8].parse().ok()?;
+    let sec: i64 = rest[8..10].parse().ok()?;
+    let days = days_from_civil(y, mo, d);
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + sec).ok()
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// (subject CN, notBefore, notAfter) of an X.509 certificate, parsed minimally.
+pub fn cert_cn_and_validity(cert_der: &[u8]) -> Option<(String, u64, u64)> {
+    let (tag, content, _) = read_tlv(cert_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tag, tbs, _) = read_tlv(content)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut rest = tbs;
+    if let Some((t, _, r)) = read_tlv(rest)
+        && t == 0xa0
+    {
+        rest = r; // [0] version
+    }
+    let (_, _, r) = read_tlv(rest)?; // serial
+    rest = r;
+    let (_, _, r) = read_tlv(rest)?; // signature algorithm
+    rest = r;
+    let (_, _, r) = read_tlv(rest)?; // issuer
+    rest = r;
+    let (vtag, vcontent, r) = read_tlv(rest)?; // validity
+    if vtag != 0x30 {
+        return None;
+    }
+    let (nb, na) = validity_times(vcontent)?;
+    let (stag, scontent, _) = read_tlv(r)?; // subject
+    if stag != 0x30 {
+        return None;
+    }
+    let cn = extract_cn(scontent)?;
+    Some((cn, nb, na))
+}

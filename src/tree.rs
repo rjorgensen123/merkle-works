@@ -281,6 +281,29 @@ pub fn verify_subtree_consistency(
     }
 }
 
+/// Select the two subtrees that together cover [start, end), draft §4.5.1
+/// (COVERING_SUBTREES): returns `[(s1, e1), (s2, e2)]` with [s1, e1) and [s2, e2) both valid
+/// subtrees and [s1, e1) ∪ [s2, e2) = [start, end). Requires start <= end.
+pub fn covering_subtrees(start: u64, end: u64) -> [(u64, u64); 2] {
+    assert!(start <= end, "covering_subtrees requires start <= end");
+    if end - start <= 1 {
+        return [(start, end), (end, end)];
+    }
+    let last = end - 1;
+    let split = 63 - (start ^ last).leading_zeros(); // MSB where start and last differ
+    let mid = last & !((1u64 << split) - 1);
+    let low = start & ((1u64 << split) - 1);
+    let mut left_split = 0u32;
+    for b in (0..split).rev() {
+        if low & (1u64 << b) == 0 {
+            left_split = b + 1;
+            break;
+        }
+    }
+    let left_start = start & !((1u64 << left_split) - 1);
+    [(left_start, mid), (mid, end)]
+}
+
 /// Verify a consistency proof between tree sizes `m` and `n` (0 < m < n), RFC 9162 §2.1.4.2:
 /// `hash_m` is the tree hash of [0, m), `hash_n` of [0, n). This is
 /// `verify_subtree_consistency(0, m, n, …)`.

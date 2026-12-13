@@ -180,6 +180,11 @@ impl TbsCertificateLogEntry {
         if let Ok((tlv, r)) = der::read_tlv(rest)
             && tlv.tag == der::TAG_CTX_0
         {
+            // [0] EXPLICIT Version: the content must be exactly one INTEGER TLV.
+            let (inner, irest) = der::read_tlv(tlv.content)?;
+            if inner.tag != 0x02 || !irest.is_empty() {
+                return Err(MtcError::Malformed);
+            }
             version = Some(der::tlv(der::TAG_CTX_0, tlv.content));
             rest = r;
         }
@@ -191,6 +196,9 @@ impl TbsCertificateLogEntry {
         if spki_tlv.tag != der::TAG_OCTET_STRING {
             return Err(MtcError::Malformed);
         }
+        if spki_tlv.content.len() != 32 {
+            return Err(MtcError::Malformed); // subjectPublicKeyInfoHash is HASH_SIZE (SHA-256)
+        }
         rest = r;
         let spki_hash = spki_tlv.content.to_vec();
         let mut issuer_unique_id = None;
@@ -200,9 +208,24 @@ impl TbsCertificateLogEntry {
             let (tlv, r) = der::read_tlv(rest)?;
             rest = r;
             match tlv.tag {
-                der::TAG_CTX_1_IMPLICIT => issuer_unique_id = Some(tlv.content.to_vec()),
-                der::TAG_CTX_2_IMPLICIT => subject_unique_id = Some(tlv.content.to_vec()),
-                der::TAG_CTX_3 => extensions = Some(der::tlv(der::TAG_CTX_3, tlv.content)),
+                der::TAG_CTX_1_IMPLICIT => {
+                    if issuer_unique_id.is_some() {
+                        return Err(MtcError::Malformed); // duplicate field
+                    }
+                    issuer_unique_id = Some(tlv.content.to_vec());
+                }
+                der::TAG_CTX_2_IMPLICIT => {
+                    if subject_unique_id.is_some() {
+                        return Err(MtcError::Malformed); // duplicate field
+                    }
+                    subject_unique_id = Some(tlv.content.to_vec());
+                }
+                der::TAG_CTX_3 => {
+                    if extensions.is_some() {
+                        return Err(MtcError::Malformed); // duplicate field
+                    }
+                    extensions = Some(der::tlv(der::TAG_CTX_3, tlv.content));
+                }
                 _ => return Err(MtcError::Malformed),
             }
         }

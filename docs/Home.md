@@ -22,8 +22,9 @@ cosignatures — all primitives from `krypto`.
 
 - **Primitives:** `krypto` — SHA-256, ML-DSA signatures, randomness, encodings. The crate
   implements no cryptographic primitive of its own.
-- **X.509/DER parsing:** `x509-parser` and `rustls-pki-types` (the same crates `nettls`
-  uses). TLS itself is not this crate's: `nettls` consumes this crate for MTC.
+- **X.509/DER parsing:** the crate's own minimal, strict DER reader (`src/der.rs`) —
+  definite lengths, minimal length octets, no trailing bytes; `rustls-pki-types`
+  supplies only the `CertificateDer` hand-over type. TLS itself is not this crate's: `nettls` consumes this crate for MTC.
 
 ## What it does
 

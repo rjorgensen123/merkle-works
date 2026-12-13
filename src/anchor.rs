@@ -24,6 +24,13 @@ impl TrustAnchorId {
         if bytes.is_empty() || bytes.len() > MAX_TRUST_ANCHOR_ID_BYTES {
             return Err(MtcError::InvalidAnchor);
         }
+        // The content octets of a relative OID: every subidentifier must be complete
+        // (no dangling continuation bit) and minimally encoded (no 0x80 group).
+        for (i, &b) in bytes.iter().enumerate() {
+            if b & 0x80 != 0 && (i == bytes.len() - 1 || b == 0x80) {
+                return Err(MtcError::InvalidAnchor);
+            }
+        }
         Ok(Self {
             bytes: bytes.to_vec(),
         })

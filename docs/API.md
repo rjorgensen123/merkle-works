@@ -22,7 +22,7 @@ pub use cosign::{sign_mldsa65, verify_mldsa65, CosignedSubtree, COSIGN_LABEL, OI
 pub use entry::{MtcLogEntry, MtcLogEntryExtension, MtcLogEntryType, TbsCertificateLogEntry};
 pub use error::MtcError;
 pub use proof::{Cosignature, MtcProof, MAX_SUBTREE_INDEX};
-pub use tree::{empty_tree_hash, evaluate_inclusion, is_valid_subtree, leaf_hash, node_hash, verify_consistency, verify_subtree_consistency, Hash, MerkleTree};
+pub use tree::{covering_subtrees, empty_tree_hash, evaluate_inclusion, is_valid_subtree, leaf_hash, node_hash, verify_consistency, verify_subtree_consistency, Hash, MerkleTree};
 ```
 
 ## anchor — trust anchor IDs
@@ -49,6 +49,7 @@ pub fn is_valid_subtree(start: u64, end: u64, n: u64) -> bool;
 pub fn evaluate_inclusion(entry_hash: &Hash, index: u64, start: u64, end: u64, proof: &[Hash]) -> Result<Hash, MtcError>;
 pub fn verify_subtree_consistency(start: u64, end: u64, n: u64, subtree_hash: &Hash, root_hash: &Hash, proof: &[Hash]) -> Result<(), MtcError>;
 pub fn verify_consistency(m: u64, hash_m: &Hash, n: u64, hash_n: &Hash, proof: &[Hash]) -> Result<(), MtcError>;
+pub fn covering_subtrees(start: u64, end: u64) -> [(u64, u64); 2];
 pub struct MerkleTree;
 impl MerkleTree {
     pub fn new() -> Self;
@@ -108,7 +109,7 @@ pub struct CosignedSubtree {
     pub subtree_hash: Hash,
 }
 impl CosignedSubtree {
-    pub fn encode(&self) -> Vec<u8>;
+    pub fn encode(&self) -> Result<Vec<u8>, MtcError>; // fails if a name is empty or > 255 bytes
 }
 pub fn oid_name(id: &TrustAnchorId) -> Vec<u8>;
 pub fn sign_mldsa65(private_key: &krypto::SecretBuf, subtree: &CosignedSubtree) -> Result<Vec<u8>, MtcError>;
@@ -147,7 +148,8 @@ pub enum MtcError {
     QuorumNotMet,
     InvalidCertificate,
     InvalidAnchor,
-    UnsupportedAlgorithm,
+    InvalidConfig,
+    SigningFailed,
 }
 ```
 
@@ -189,6 +191,8 @@ pub struct ParsedMtc {
     pub subject_der: Vec<u8>,
     pub spki_der: Vec<u8>,
     pub extensions_der: Option<Vec<u8>>,
+    pub issuer_unique_id: Option<Vec<u8>>,
+    pub subject_unique_id: Option<Vec<u8>>,
     pub proof: MtcProof,
 }
 pub fn parse_mtc(cert_der: &[u8]) -> Result<ParsedMtc, MtcError>;
@@ -212,4 +216,8 @@ pub struct VerifiedMtc {
     pub index: u64,
 }
 pub fn verify_standalone_mtc(cert_der: &[u8], anchors: &TrustAnchors) -> Result<VerifiedMtc, MtcError>;
+// Note: replaces only the signature-verification part of X.509 path validation (draft
+// §7.2) — the relying party must still check expiry and bind the subject name.
+// Unrecognized cosigner IDs are ignored; an invalid cosignature from a trusted cosigner
+// does not count toward the quorum but does not abort verification either.
 ```

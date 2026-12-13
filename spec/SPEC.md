@@ -52,7 +52,7 @@ the TLS stack. `nettls` (and through it, servers and clients) gets MTC support b
 on this crate; the crate itself stays strictly on the MTC side. All cryptographic primitives
 — SHA-256, ML-DSA signatures, randomness, encodings — come from `krypto`; this crate
 implements no primitive of its own. X.509/DER parsing is not reinvented either: parsing
-uses `x509-parser` and `rustls-pki-types` (the same crates `nettls` uses).
+is the crate's own minimal strict DER reader (src/der.rs); `rustls-pki-types` supplies only the `CertificateDer` type.
 
 ## 3. Scope
 

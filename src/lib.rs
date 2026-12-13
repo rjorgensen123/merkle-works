@@ -12,8 +12,10 @@
 //! this crate to speak MTC.
 //!
 //! The crate builds no cryptographic primitive of its own: SHA-256, ML-DSA signatures,
-//! randomness and encodings come from the `krypto` crate; X.509/DER parsing uses
-//! `x509-parser` and `rustls-pki-types`.
+//! randomness and encodings come from the `krypto` crate. DER/X.509 parsing is the
+//! crate's own minimal, strict reader (`src/der.rs`: definite lengths, minimal length
+//! octets, no trailing bytes — no panics on untrusted input); `rustls-pki-types` supplies
+//! only the `CertificateDer` hand-over type.
 //!
 //! This page is the integration guide: everything an application needs. The full contract —
 //! every type, every error, every guarantee — is [`docs/API.md`][api]; the longer guide is
@@ -66,6 +68,6 @@ pub use entry::{MtcLogEntry, MtcLogEntryExtension, MtcLogEntryType, TbsCertifica
 pub use error::MtcError;
 pub use proof::{Cosignature, MAX_SUBTREE_INDEX, MtcProof};
 pub use tree::{
-    Hash, MerkleTree, empty_tree_hash, evaluate_inclusion, is_valid_subtree, leaf_hash, node_hash,
-    verify_consistency, verify_subtree_consistency,
+    Hash, MerkleTree, covering_subtrees, empty_tree_hash, evaluate_inclusion, is_valid_subtree,
+    leaf_hash, node_hash, verify_consistency, verify_subtree_consistency,
 };

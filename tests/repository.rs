@@ -149,6 +149,7 @@ const WORKFLOWS: &[(&str, &[&str], &[&str])] = &[
             "docs/API.md",
             "docs/Usage.md",
             "README.md",
+            "test-pki/**",
             ".github/workflows/**",
             ".gitea/workflows/**",
         ],

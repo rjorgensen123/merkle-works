@@ -32,6 +32,36 @@ semantic versioning.
   and the README/Usage dependency snippets use `mtc-works = "..."` (the library is still
   imported as `merkle_works`); the old `merkle-works = "..."` package no longer exists on
   crates.io.
+- Strictness and correctness fixes from review (draft-ietf-plants-merkle-tree-certs-09):
+  - `der`: reject non-minimal long-form DER lengths.
+  - `anchor`: `TrustAnchorId::from_binary` rejects a dangling continuation bit and
+    `0x80` groups.
+  - `entry`: `version` [0] must wrap exactly one INTEGER, duplicate [1]/[2]/[3] fields
+    are rejected, and the SPKI hash must be exactly 32 bytes.
+  - `cosign`: `CosignedSubtree::encode` returns `Result` and rejects empty or >255-byte
+    cosigner names; signing failures map to `MtcError::SigningFailed`.
+  - `proof`: inclusion-proof decode uses the minimal fixed length (17 bytes), rejects
+    `end <= start`, and maps unknown cosigner IDs to `Malformed`.
+  - `cert`: `oid_dotted` no longer panics on an empty OID (base-128 first sub-identifier);
+    INTEGERs longer than 8 bytes and non-minimal leading zeros are rejected; `build`
+    rejects `log_number == 0` and out-of-subtree indices; `verify` rejects `log_number == 0`
+    (draft §7.2 step 5), validates the subtree range via `is_valid_subtree`, carries
+    `issuerUniqueID`/`subjectUniqueID` into the reconstructed entry (`ParsedMtc`, now
+    `#[non_exhaustive]`), counts only valid cosignatures and returns `UntrustedCosigner`
+    when no trusted cosigner signed (draft §7.2 step 12).
+  - New errors: `MtcError::InvalidConfig`, `MtcError::SigningFailed`; removed the dead
+    `UnsupportedAlgorithm` variant.
+- `MerkleTree::covering_subtrees(start, end)` returns the (at most two) subtrees covering
+  a range; `MerkleTree` implements `Default` again.
+- Docs no longer claim `x509-parser` — DER/X.509 parsing is the crate's own strict reader
+  (`src/der.rs`); `docs/Usage.md` notes that the relying party must check the validity
+  window and name binding (draft §7.2).
+- `test-httpserver`: `demo-pki.bin` load no longer panics on a truncated file (missing vs
+  truncated cosigner key distinguished); the client verifier now binds the requested DNS
+  name to the certificate CN and checks the validity window; TLS 1.2 handshake signatures
+  are verified with `verify_tls12_signature`; the server caps request headers at 16 KiB
+  (431 + close); the module doc points at `server::BIND_ADDR`.
+- CI (`rust.yml`, GitHub + Gitea) now also triggers on changes under `test-pki/**`.
 
 ### Notes
 

@@ -40,4 +40,8 @@ evaluates the inclusion proof to the subtree hash, verifies each cosignature aga
 trusted cosigner keys (trust anchor IDs), and checks the certificate fields against the log
 entry. Any failure is an error, never a partial acceptance.
 
+Note that, per draft §7.2, the relying party (the client) is responsible for checking that
+the certificate is within its validity window and that the requested name matches the
+certificate's subject/SAN — `verify` checks the Merkle/cosignature/log-binding only.
+
 The exact types, functions and errors are in **[API](API.md)**.
