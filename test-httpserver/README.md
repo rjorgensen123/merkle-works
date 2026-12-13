@@ -25,7 +25,7 @@ the client reads the same file, so both sides share one PKI. Delete the file to 
 ## Run
 
 **First: set the domain.** In `src/mtc.rs` at the very top, change `SERVER_NAME`
-(currently `"mtc.test"`) to your domain, e.g. `"www.jorgensen.no"`. Port is `BIND_ADDR` at the
+(currently `"mtc.test"`) to your domain, e.g. `"example.com"`. Port is `BIND_ADDR` at the
 top of `src/server.rs`. Then:
 
 ```sh

@@ -6,11 +6,11 @@
 // ┌────────────────────────────────────────────────────────────────────────────┐
 // │  SETTINGS — THIS IS THE ONLY THING YOU NORMALLY NEED TO CHANGE.            │
 // │  Set SERVER_NAME to the domain the certificate is for (e.g.               │
-// │  "www.jorgensen.no"), then run `cargo run -- issue` and `cargo run --     │
+// │  "example.com"), then run `cargo run -- issue` and `cargo run --     │
 // │  server`. The port lives in src/server.rs (BIND_ADDR).                     │
 // └────────────────────────────────────────────────────────────────────────────┘
 /// The domain the demo certificate is issued for (goes into the subject CN).
-pub const SERVER_NAME: &str = "mtc.test"; // ← CHANGE THIS to your domain, e.g. "www.jorgensen.no"
+pub const SERVER_NAME: &str = "mtc.test"; // ← CHANGE THIS to your domain, e.g. "example.com"
 
 use merkle_works::{
     Cosignature, CosignedSubtree, MerkleTree, MtcCertParams, MtcLogEntry, MtcLogEntryType,
