@@ -28,9 +28,6 @@ jobs:
     timeout-minutes: 15
     container:
       image: rust:1-trixie
-    defaults:
-      run:
-        working-directory: windows-client
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,12 +36,13 @@ jobs:
 
       - name: Use the Rust the code asks for
         run: |
+          cd windows-client
           RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
           rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
           rustup default "$RUST"
 
       - name: Clippy (report only)
-        run: cargo clippy --all-targets --locked
+        run: cd windows-client && cargo clippy --all-targets --locked
 
       - name: Test
-        run: cargo test --locked --all-targets
+        run: cd windows-client && cargo test --locked --all-targets
