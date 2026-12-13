@@ -1,0 +1,26 @@
+# Author: Roger Jørgensen <rogerj@gmail.com>
+# Co-Authored-By: Antigravity (agy) <antigravity@google.com>
+
+# Gradle / Android build outputs
+.gradle/
+build/
+app/build/
+app/src/main/jniLibs/
+local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Signing keys / secrets (never commit)
+*.keystore
+*.jks
+
+# Rust build outputs
+rust-core/target/
+
+# IDE & OS files
+*.iml
+.idea/
+.DS_Store
+Thumbs.db

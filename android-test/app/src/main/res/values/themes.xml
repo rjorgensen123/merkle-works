@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Author: Roger Jørgensen <rogerj@gmail.com> -->
+<!-- Co-Authored-By: Antigravity (agy) <antigravity@google.com> -->
+<resources>
+    <style name="Theme.MtcAndroidTest" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>
