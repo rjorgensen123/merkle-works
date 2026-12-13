@@ -39,6 +39,22 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
   below its size, and fails with "cosigner quorum not met" before it reads the
   certificate when the quorum is 0 or above the number of cosigners, also for trust
   anchors not built by `TrustAnchors::new`.
+- The main fetch and each bootstrap fetch use a response only once it is complete, by the
+  rules of the Windows test client (`windows-client/`): interim 1xx header blocks are
+  skipped; the header block of the final response must end with an empty line; with
+  chunked transfer coding the terminating chunk must be present; with `Content-Length` the
+  body must be at least that long, and an invalid `Content-Length` is refused; with
+  neither, the connection must have ended with a TLS `close_notify`; a 204 or 304 response
+  has no body. An incomplete response fails the request with an error that says what is
+  missing: the main fetch returns no body, headers or bootstrapped anchors, and a bootstrap
+  fetch builds no anchors. A read error after the first data is an error, except a
+  connection that ends without `close_notify`, which the completeness check judges. The
+  status, the headers and the body are then taken from the final response, the body by its
+  framing: at most `Content-Length` bytes, or the decoded chunks. Before, a response cut
+  short was taken as whole: 400 of 1000 bytes gave an `ok` result, a partial chunk was
+  accepted, a chunked body without its terminating chunk was shown with its raw chunk
+  framing, and a cut-off `anchors.txt` could parse into different, well-formed trust
+  anchors.
 
 ### Fixed
 

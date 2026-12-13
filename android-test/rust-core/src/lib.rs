@@ -528,10 +528,23 @@ fn fetch_bootstrap_file(
         .and_then(|_| tls.flush())
         .map_err(|e| deadline.io_error(&format!("HTTPS bootstrap request for {path} failed"), e))?;
 
+    read_bootstrap_file_body(&mut tls, path, deadline)
+}
+
+/// Reads the bootstrap response for `path` from `stream` and returns the file's body. A read
+/// error is an error, except `UnexpectedEof` after the first data, which ends the stream and
+/// is judged by [`check_http_response_complete`]. The response must be complete, with status
+/// 200 and a body of 1 to [`MAX_BOOTSTRAP_FILE_BYTES`] bytes.
+fn read_bootstrap_file_body(
+    stream: &mut impl Read,
+    path: &str,
+    deadline: RequestDeadline,
+) -> Result<Vec<u8>, String> {
     let mut raw_resp = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut end = StreamEnd::Closed;
     loop {
-        match tls.read(&mut chunk) {
+        match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 if raw_resp.len() + n > MAX_BOOTSTRAP_FILE_BYTES + 16 * 1024 {
@@ -546,18 +559,16 @@ fn fetch_bootstrap_file(
                 return Err(format!("HTTPS bootstrap read for {path} failed: {e}"));
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw_resp.is_empty() => {
+                end = StreamEnd::UnexpectedEof;
                 break;
             }
-            Err(e) => {
-                if raw_resp.is_empty() {
-                    return Err(format!("HTTPS bootstrap read for {path} failed: {e}"));
-                }
-                break;
-            }
+            Err(e) => return Err(format!("HTTPS bootstrap read for {path} failed: {e}")),
         }
     }
 
-    let (status_line, http_status, _headers, body) = split_http_response(&raw_resp);
+    let (status_line, http_status, _headers, body) = check_http_response_complete(&raw_resp, end)
+        .and_then(|()| split_http_response(&raw_resp))
+        .map_err(|e| format!("Bootstrap fetch {path} failed: {e}"))?;
     if http_status != 200 {
         return Err(format!(
             "Bootstrap fetch {path} returned unexpected HTTP status: {status_line}"
@@ -1206,20 +1217,20 @@ fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<DeadlineStrea
     )
 }
 
-/// Reads the response until the stream ends, at most `max_bytes`. A read that ends on the
-/// request's time limit is an error, also after the first data, and so is a failure to set
-/// the socket timeout. An interrupted read is retried. Any other read error is an error
-/// before the first data and ends the response after it.
+/// Reads the response until the stream ends, at most `max_bytes`. An interrupted read is
+/// retried. A read error is an error, except `UnexpectedEof` after the first data, which
+/// ends the stream and is returned as [`StreamEnd::UnexpectedEof`] for the caller to judge.
+/// A read that ends on the request's time limit is the time-limit error.
 fn read_bounded(
     stream: &mut impl Read,
     max_bytes: usize,
     deadline: RequestDeadline,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, StreamEnd), String> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
         match stream.read(&mut buf) {
-            Ok(0) => return Ok(out),
+            Ok(0) => return Ok((out, StreamEnd::Closed)),
             Ok(n) => {
                 if out.len() + n > max_bytes {
                     return Err(format!(
@@ -1229,11 +1240,14 @@ fn read_bounded(
                 out.extend_from_slice(&buf[..n]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() => {
+                return Ok((out, StreamEnd::UnexpectedEof));
+            }
             Err(e) if is_timeout(&e) => return Err(deadline.exceeded()),
-            Err(e) if is_socket_timeout_setup_failure(&e) || out.is_empty() => {
+            Err(e) if is_socket_timeout_setup_failure(&e) => {
                 return Err(format!("TLS read failed: {e}"));
             }
-            Err(_) => return Ok(out),
+            Err(e) => return Err(format!("TLS read failed: {e}")),
         }
     }
 }
@@ -1442,12 +1456,150 @@ fn resolve_anchors_for_network(
     Ok(AnchorPlan::Ready(Some(anchors), desc, Some(bootstrapped)))
 }
 
-fn split_http_response(raw: &[u8]) -> (String, i32, String, Vec<u8>) {
-    let sep = raw.windows(4).position(|w| w == b"\r\n\r\n");
-    let (head_bytes, body_raw) = match sep {
-        Some(idx) => (&raw[..idx], &raw[idx + 4..]),
-        None => (raw, &[][..]),
-    };
+/// How the response stream of a request ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamEnd {
+    /// The stream ended with a proper close (for TLS, the peer's `close_notify`).
+    Closed,
+    /// The connection ended without a proper TLS close (`UnexpectedEof` after the first data).
+    UnexpectedEof,
+}
+
+/// The error of a response with neither `Content-Length` nor chunked transfer coding whose
+/// connection ended without a proper TLS close: its end cannot be told from a cut.
+const UNFRAMED_RESPONSE_WITHOUT_CLOSE: &str = "incomplete HTTP response: it has neither Content-Length nor chunked transfer coding, and the connection ended without a TLS close_notify";
+
+/// The error of a response whose header block does not end with an empty line.
+const HEADER_BLOCK_WITHOUT_END: &str =
+    "incomplete HTTP response: the header block does not end with an empty line";
+
+/// How the body of a response is delimited, as given by its header block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyFraming {
+    /// A 204 or 304 response, which has no body.
+    NoBody,
+    /// Chunked transfer coding, which wins over `Content-Length`.
+    Chunked,
+    /// `Content-Length`, with its value.
+    ContentLength(usize),
+    /// Neither: the body runs until the stream ends.
+    UntilStreamEnd,
+}
+
+/// Reads the framing of a response from its header block (the status line and the header
+/// lines, separated by CRLF). An invalid `Content-Length` is an error.
+fn body_framing(header_text: &str) -> Result<BodyFraming, String> {
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let code = status_line.split_whitespace().nth(1).unwrap_or("");
+    if code == "204" || code == "304" {
+        return Ok(BodyFraming::NoBody);
+    }
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let name = name.trim();
+            let v = val.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                content_length = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid Content-Length '{v}'"))?,
+                );
+            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+        }
+    }
+
+    Ok(if chunked {
+        BodyFraming::Chunked
+    } else if let Some(cl) = content_length {
+        BodyFraming::ContentLength(cl)
+    } else {
+        BodyFraming::UntilStreamEnd
+    })
+}
+
+/// The error of a body shorter than its `Content-Length`.
+fn short_body_error(got: usize, content_length: usize) -> String {
+    format!(
+        "incomplete HTTP response: the body has {got} of the {content_length} bytes given by Content-Length"
+    )
+}
+
+/// The final response of a response stream, after the interim 1xx header blocks at the start,
+/// each of which must be complete: its header block, without the empty line that ends it, and
+/// the bytes after that line. A header block that does not end with an empty line, or a stream
+/// that ends after the interim blocks, is an error.
+fn final_response(response: &[u8]) -> Result<(&[u8], &[u8]), String> {
+    let mut rest = response;
+    let mut after_interim = false;
+    loop {
+        if after_interim && rest.is_empty() {
+            return Err(
+                "incomplete HTTP response: the stream ends after an interim 1xx response, without a final response"
+                    .into(),
+            );
+        }
+        let sep = rest
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or(HEADER_BLOCK_WITHOUT_END)?;
+        let (head, body) = (&rest[..sep], &rest[sep + 4..]);
+        let header_text = String::from_utf8_lossy(head);
+        let status_line = header_text.split("\r\n").next().unwrap_or("");
+        let code = status_line.split_whitespace().nth(1).unwrap_or("");
+        let is_code = code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit());
+        if !(is_code && code.starts_with('1')) {
+            return Ok((head, body));
+        }
+        rest = body;
+        after_interim = true;
+    }
+}
+
+/// Checks that the final response of a request is complete, before any of it is used.
+/// Interim 1xx header blocks at the start are skipped by [`final_response`], each of them
+/// complete. For the final response: the header block ends with an empty line; a 204 or 304
+/// response has no body; a chunked body has its terminating chunk; a body with
+/// `Content-Length` is at least that long; a body with neither ended with a proper TLS close.
+fn check_http_response_complete(response: &[u8], end: StreamEnd) -> Result<(), String> {
+    let (head, body) = final_response(response)?;
+    let header_text = String::from_utf8_lossy(head);
+
+    match body_framing(&header_text)? {
+        BodyFraming::NoBody => {}
+        BodyFraming::Chunked => {
+            decode_chunked_body(body, MAX_HTTP_RESPONSE_BYTES).map_err(|e| {
+                format!("incomplete HTTP response: the chunked body has no terminating chunk ({e})")
+            })?;
+        }
+        BodyFraming::ContentLength(cl) => {
+            if body.len() < cl {
+                return Err(short_body_error(body.len(), cl));
+            }
+        }
+        BodyFraming::UntilStreamEnd => {
+            if end == StreamEnd::UnexpectedEof {
+                return Err(UNFRAMED_RESPONSE_WITHOUT_CLOSE.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Splits a response, after [`check_http_response_complete`] has accepted it, into the status
+/// line, status code, header lines and body of its final response, found by
+/// [`final_response`]. The body is taken by the framing of that response's header block: none
+/// for a 204 or 304 response, the decoded chunks with chunked transfer coding, the first
+/// `Content-Length` bytes with `Content-Length`, and otherwise the rest of the stream. A body
+/// that does not hold what its framing gives is an error.
+fn split_http_response(raw: &[u8]) -> Result<(String, i32, String, Vec<u8>), String> {
+    let (head_bytes, body_raw) = final_response(raw)?;
     let head_text = String::from_utf8_lossy(head_bytes).into_owned();
     let mut lines = head_text.lines();
     let status_line = lines.next().unwrap_or("").trim().to_string();
@@ -1457,7 +1609,6 @@ fn split_http_response(raw: &[u8]) -> (String, i32, String, Vec<u8>) {
         .and_then(|s| s.parse::<i32>().ok())
         .unwrap_or(0);
 
-    let mut is_chunked = false;
     let mut headers_clean = String::new();
     for line in lines {
         let trimmed = line.trim();
@@ -1466,45 +1617,58 @@ fn split_http_response(raw: &[u8]) -> (String, i32, String, Vec<u8>) {
                 headers_clean.push('\n');
             }
             headers_clean.push_str(trimmed);
-            if trimmed.to_ascii_lowercase().starts_with("transfer-encoding:")
-                && trimmed.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
-            }
         }
     }
 
-    let body = if is_chunked {
-        decode_chunked(body_raw).unwrap_or_else(|| body_raw.to_vec())
-    } else {
-        body_raw.to_vec()
+    let body = match body_framing(&head_text)? {
+        BodyFraming::NoBody => Vec::new(),
+        BodyFraming::Chunked => decode_chunked(body_raw)
+            .ok_or("incomplete HTTP response: the chunked body has no terminating chunk")?,
+        BodyFraming::ContentLength(cl) => body_raw
+            .get(..cl)
+            .ok_or_else(|| short_body_error(body_raw.len(), cl))?
+            .to_vec(),
+        BodyFraming::UntilStreamEnd => body_raw.to_vec(),
     };
 
-    (status_line, http_status, headers_clean, body)
+    Ok((status_line, http_status, headers_clean, body))
 }
 
-fn decode_chunked(mut input: &[u8]) -> Option<Vec<u8>> {
+/// Decodes a chunked body that ends with its terminating chunk; `None` when it is malformed,
+/// lacks its terminating chunk or exceeds [`MAX_HTTP_RESPONSE_BYTES`].
+fn decode_chunked(input: &[u8]) -> Option<Vec<u8>> {
+    decode_chunked_body(input, MAX_HTTP_RESPONSE_BYTES).ok()
+}
+
+/// Decodes a chunked body of at most `max_bytes`. Each chunk must be complete and followed by
+/// CRLF, and the body must end with its terminating chunk; otherwise the error says what is
+/// wrong.
+fn decode_chunked_body(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
-        let crlf = input.windows(2).position(|w| w == b"\r\n")?;
-        let size_line = std::str::from_utf8(&input[..crlf]).ok()?.trim();
-        let size_hex = size_line.split(';').next()?.trim();
-        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        let crlf = input
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("malformed chunked encoding: missing chunk size CRLF")?;
+        let size_line = std::str::from_utf8(&input[..crlf])
+            .map_err(|_| "malformed chunked encoding: non-UTF-8 chunk size")?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("malformed chunked encoding: invalid size '{size_hex}'"))?;
         input = &input[crlf + 2..];
-        if size == 0 {
+        if chunk_len == 0 {
             break;
         }
-        if input.len() < size {
-            out.extend_from_slice(input);
-            break;
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(format!("chunked body exceeds {max_bytes} bytes"));
         }
-        out.extend_from_slice(&input[..size]);
-        input = &input[size..];
-        if input.starts_with(b"\r\n") {
-            input = &input[2..];
+        if input.len() < chunk_len + 2 || &input[chunk_len..chunk_len + 2] != b"\r\n" {
+            return Err("malformed chunked encoding: truncated chunk".into());
         }
+        out.extend_from_slice(&input[..chunk_len]);
+        input = &input[chunk_len + 2..];
     }
-    Some(out)
+    Ok(out)
 }
 
 pub fn handle_fetch_request(raw_kv: &str) -> String {
@@ -1594,8 +1758,14 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
         .negotiated_cipher_suite()
         .map(|c| format!("{:?}", c.suite()));
 
-    let raw_resp = match read_bounded(&mut tls, MAX_HTTP_RESPONSE_BYTES, deadline) {
-        Ok(raw) => raw,
+    // The response is used only once it is complete; an incomplete one fails the request.
+    let http_parsed =
+        read_bounded(&mut tls, MAX_HTTP_RESPONSE_BYTES, deadline).and_then(|(raw_resp, end)| {
+            check_http_response_complete(&raw_resp, end)?;
+            split_http_response(&raw_resp)
+        });
+    let http_parsed = match http_parsed {
+        Ok(parsed) => parsed,
         Err(e) => {
             let rep = report.lock().unwrap();
             return build_result_json(
@@ -1613,7 +1783,6 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
         }
     };
 
-    let http_parsed = split_http_response(&raw_resp);
     let rep = report.lock().unwrap();
     let ok = rep.verified.is_some() || inspect_only;
     build_result_json(
@@ -2010,6 +2179,197 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_responses_are_errors() {
+        let no_header_end = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n";
+        assert_eq!(
+            check_http_response_complete(no_header_end, StreamEnd::Closed),
+            Err(HEADER_BLOCK_WITHOUT_END.to_string())
+        );
+
+        let short_body = b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
+        assert_eq!(
+            check_http_response_complete(short_body, StreamEnd::Closed),
+            Err(
+                "incomplete HTTP response: the body has 5 of the 10 bytes given by Content-Length"
+                    .to_string()
+            )
+        );
+
+        let invalid_length = b"HTTP/1.1 200 OK\r\nContent-Length: ten\r\n\r\nshort";
+        assert_eq!(
+            check_http_response_complete(invalid_length, StreamEnd::Closed),
+            Err("invalid Content-Length 'ten'".to_string())
+        );
+
+        let no_last_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n";
+        assert_eq!(
+            check_http_response_complete(no_last_chunk, StreamEnd::Closed),
+            Err("incomplete HTTP response: the chunked body has no terminating chunk (malformed chunked encoding: missing chunk size CRLF)".to_string())
+        );
+
+        let unframed = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody";
+        assert_eq!(
+            check_http_response_complete(unframed, StreamEnd::UnexpectedEof),
+            Err(UNFRAMED_RESPONSE_WITHOUT_CLOSE.to_string())
+        );
+
+        let hints_then_short_body =
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort";
+        assert_eq!(
+            check_http_response_complete(hints_then_short_body, StreamEnd::Closed),
+            Err(
+                "incomplete HTTP response: the body has 5 of the 10 bytes given by Content-Length"
+                    .to_string()
+            )
+        );
+
+        let only_hints = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+        assert_eq!(
+            check_http_response_complete(only_hints, StreamEnd::Closed),
+            Err("incomplete HTTP response: the stream ends after an interim 1xx response, without a final response".to_string())
+        );
+    }
+
+    #[test]
+    fn complete_responses_are_accepted() {
+        let with_length = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
+        assert_eq!(
+            check_http_response_complete(with_length, StreamEnd::UnexpectedEof),
+            Ok(())
+        );
+
+        let chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n";
+        assert_eq!(
+            check_http_response_complete(chunked, StreamEnd::UnexpectedEof),
+            Ok(())
+        );
+
+        let unframed = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody";
+        assert_eq!(
+            check_http_response_complete(unframed, StreamEnd::Closed),
+            Ok(())
+        );
+
+        let no_content = b"HTTP/1.1 204 No Content\r\n\r\n";
+        assert_eq!(
+            check_http_response_complete(no_content, StreamEnd::UnexpectedEof),
+            Ok(())
+        );
+
+        let hints_then_complete =
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
+        assert_eq!(
+            check_http_response_complete(hints_then_complete, StreamEnd::Closed),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn the_body_of_a_complete_response_is_taken_by_its_framing() {
+        let with_length = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody and more";
+        assert_eq!(
+            split_http_response(with_length),
+            Ok((
+                "HTTP/1.1 200 OK".to_string(),
+                200,
+                "Content-Length: 4".to_string(),
+                b"body".to_vec()
+            ))
+        );
+
+        let chunked =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n";
+        assert_eq!(
+            split_http_response(chunked).map(|(.., body)| body),
+            Ok(b"body".to_vec())
+        );
+
+        let unframed = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody";
+        assert_eq!(
+            split_http_response(unframed).map(|(.., body)| body),
+            Ok(b"body".to_vec())
+        );
+
+        let no_content = b"HTTP/1.1 204 No Content\r\n\r\nbody";
+        assert_eq!(
+            split_http_response(no_content).map(|(.., body)| body),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn the_result_is_taken_from_the_final_response_after_an_interim_one() {
+        let hints_then_complete =
+            b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
+        assert_eq!(
+            split_http_response(hints_then_complete),
+            Ok((
+                "HTTP/1.1 200 OK".to_string(),
+                200,
+                "Content-Length: 4".to_string(),
+                b"body".to_vec()
+            ))
+        );
+
+        let deadline = RequestDeadline::start(Duration::from_secs(10)).expect("deadline");
+        assert_eq!(
+            read_bootstrap_file_body(
+                &mut &hints_then_complete[..],
+                BOOTSTRAP_ANCHORS_PATH,
+                deadline
+            ),
+            Ok(b"body".to_vec())
+        );
+    }
+
+    #[test]
+    fn a_bootstrap_response_with_a_cut_off_anchors_txt_is_an_error() {
+        let deadline = RequestDeadline::start(Duration::from_secs(10)).expect("deadline");
+        let cosigner_line = "cosigner_id = 81fd59";
+        let cut_at = EMBEDDED_ANCHORS_TXT
+            .find(cosigner_line)
+            .expect("the bundled anchors.txt has a cosigner_id line")
+            + cosigner_line.len();
+        let cut_off = &EMBEDDED_ANCHORS_TXT[..cut_at];
+
+        // On its own, the cut-off text still parses into anchors, with another cosigner ID.
+        let (cut_off_anchors, _) =
+            build_anchors_from_bootstrap(cut_off.as_bytes(), EMBEDDED_COSIGNER_PUB_DER)
+                .expect("the cut-off anchors.txt parses");
+        assert_eq!(cut_off_anchors.cosigners[0].id.to_oid_dotted(), "32473");
+
+        let full_length = EMBEDDED_ANCHORS_TXT.len();
+        let complete = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {full_length}\r\n\r\n{EMBEDDED_ANCHORS_TXT}"
+        );
+        assert_eq!(
+            read_bootstrap_file_body(&mut complete.as_bytes(), BOOTSTRAP_ANCHORS_PATH, deadline),
+            Ok(EMBEDDED_ANCHORS_TXT.as_bytes().to_vec())
+        );
+
+        let short = format!("HTTP/1.1 200 OK\r\nContent-Length: {full_length}\r\n\r\n{cut_off}");
+        assert_eq!(
+            read_bootstrap_file_body(&mut short.as_bytes(), BOOTSTRAP_ANCHORS_PATH, deadline),
+            Err(format!(
+                "Bootstrap fetch /test-pki/anchors.txt failed: incomplete HTTP response: the body has {} of the {full_length} bytes given by Content-Length",
+                cut_off.len()
+            ))
+        );
+
+        let mut unframed_cut = DataThenError {
+            data: Some(format!("HTTP/1.1 200 OK\r\n\r\n{cut_off}").into_bytes()),
+            error: Some(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        };
+        assert_eq!(
+            read_bootstrap_file_body(&mut unframed_cut, BOOTSTRAP_ANCHORS_PATH, deadline),
+            Err(format!(
+                "Bootstrap fetch /test-pki/anchors.txt failed: {UNFRAMED_RESPONSE_WITHOUT_CLOSE}"
+            ))
+        );
+    }
+
+    #[test]
     fn decode_hex_accepts_only_ascii_hex_digits() {
         // Four bytes of UTF-8: an even length whose second byte pair splits the `é`.
         assert_eq!(decode_hex("aé1"), None);
@@ -2182,6 +2542,57 @@ mod tests {
             Err(format!(
                 "HTTP response exceeded {MAX_HTTP_RESPONSE_BYTES} byte safety limit"
             ))
+        );
+    }
+
+    /// Yields `data` on the first read and fails the next read with `error`.
+    struct DataThenError {
+        data: Option<Vec<u8>>,
+        error: Option<std::io::Error>,
+    }
+
+    impl Read for DataThenError {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(data) = self.data.take() {
+                buf[..data.len()].copy_from_slice(&data);
+                return Ok(data.len());
+            }
+            Err(self.error.take().expect("one read after the data"))
+        }
+    }
+
+    #[test]
+    fn a_read_error_after_the_first_data_is_an_error() {
+        let deadline = RequestDeadline::start(Duration::from_secs(10)).expect("deadline");
+        let mut reader = DataThenError {
+            data: Some(b"HTTP/1.1".to_vec()),
+            error: Some(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        };
+        let err = read_bounded(&mut reader, 1024, deadline).expect_err("connection reset");
+        assert!(err.starts_with("TLS read failed: "), "{err}");
+
+        let mut reader = DataThenError {
+            data: Some(b"HTTP/1.1".to_vec()),
+            error: Some(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        };
+        let err = read_bootstrap_file_body(&mut reader, BOOTSTRAP_ANCHORS_PATH, deadline)
+            .expect_err("connection reset");
+        assert!(
+            err.starts_with("HTTPS bootstrap read for /test-pki/anchors.txt failed: "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn read_bounded_reports_an_unexpected_eof_after_partial_data() {
+        let deadline = RequestDeadline::start(Duration::from_secs(10)).expect("deadline");
+        let mut reader = DataThenError {
+            data: Some(b"HTTP/1.1".to_vec()),
+            error: Some(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+        };
+        assert_eq!(
+            read_bounded(&mut reader, 1024, deadline),
+            Ok((b"HTTP/1.1".to_vec(), StreamEnd::UnexpectedEof))
         );
     }
 
