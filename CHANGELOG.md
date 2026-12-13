@@ -38,8 +38,9 @@ semantic versioning.
 
 - `parse_mtc` and `verify_standalone_mtc` accept the `signatureAlgorithm` and the
   TBSCertificate `signature` only when each is exactly the DER of `id-alg-mtcProof` with
-  parameters omitted, compared byte for byte, and return `MtcError::InvalidCertificate`
-  for anything else, as for a different algorithm. Before, the OID was decoded to a dotted
+  parameters omitted, compared byte for byte. Any other well-formed field is
+  `MtcError::InvalidCertificate`, as for a different algorithm; a field that is not a
+  readable DER element is `MtcError::Malformed`, as before. Before, the OID was decoded to a dotted
   string: an OID in which no octet ends a subidentifier (for example `80`) made the parser
   panic, and an unterminated tail, a non-minimal `0x80` group or a subidentifier wider than
   64 bits was accepted.
@@ -59,7 +60,8 @@ semantic versioning.
   DER order (`[1]` issuerUniqueID, `[2]` subjectUniqueID, `[3]` extensions), and a present
   `[0]` version only as an INTEGER of one content octet with the value 1 (v2) or 2 (v3).
   Any other order, an empty or non-minimal version INTEGER, and an explicit v1 (0), the
-  DEFAULT that DER leaves out, are `MtcError::Malformed`. Before, both accepted the
+  DEFAULT that DER leaves out, are `MtcError::Malformed`; a repeated field is rejected as
+  before, with `MtcError::InvalidCertificate` in `parse_mtc`. Before, both accepted the
   optional fields in any order and any INTEGER as the version, so an encoding that is not
   DER was accepted.
 - `TrustAnchorId::from_binary` rejects the octet `0x80` only as the first octet of a
