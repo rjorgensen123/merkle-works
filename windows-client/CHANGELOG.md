@@ -33,6 +33,22 @@ semantic version independently of the root library crate.
   both inclusive. Before, a certificate from the trusted log and cosigners was accepted
   for any host and also after it had expired, if the server held its key. A failing
   check fails the TLS handshake with an error that names the check and the values.
+- The MTC parser and verifier in `src/mtc/` reject what the root library crate rejects;
+  they were copied from it before it was made stricter, and accepted certificates it
+  refuses. A DER length in the long form must be minimal. A trust anchor ID, as a cosigner
+  ID in the proof or in hex in the trust anchors, must not end in an octet with the
+  continuation bit set, and no subidentifier may start with the octet `0x80`; an invalid
+  cosigner ID in the proof is malformed input. Both signature algorithm fields must be
+  byte for byte the DER of `id-alg-mtcProof` without parameters, not only an OID that
+  decodes to it. A `[0]` version field must hold exactly one INTEGER of one octet with the
+  value 1 or 2. The optional TBS fields `issuerUniqueID`, `subjectUniqueID` and
+  `extensions` may each appear at most once, and only in that order. The serial number
+  must be a minimal, non-negative DER INTEGER of at most 64 bits: `00 01` was accepted,
+  and a serial of nine octets lost its top octet. Verification rejects log number 0 and a
+  subtree `[start, end)` whose start is not a multiple of the smallest power of two not
+  below its size, and fails with "cosigner quorum not met" before it reads the
+  certificate when the quorum is 0 or above the number of cosigners, also for trust
+  anchors not built by `TrustAnchors::new`.
 
 ### Fixed
 

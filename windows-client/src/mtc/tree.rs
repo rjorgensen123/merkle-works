@@ -24,7 +24,6 @@ pub fn node_hash(left: &Hash, right: &Hash) -> Hash {
     sha256(&buf)
 }
 
-#[allow(dead_code)]
 pub fn is_valid_subtree(start: u64, end: u64, n: u64) -> bool {
     if start > end || end > n {
         return false;

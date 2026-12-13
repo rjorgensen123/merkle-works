@@ -24,6 +24,11 @@ pub fn read_tlv(input: &[u8]) -> Result<(Tlv<'_>, &[u8]), MtcError> {
         if n == 0 || n > 4 || input.len() < 2 + n {
             return Err(MtcError::Malformed);
         }
+        // DER requires the minimal length encoding: no leading zero length octet, and a
+        // single length octet only when the short form would not do.
+        if (n > 1 && input[2] == 0) || (n == 1 && input[2] < 0x80) {
+            return Err(MtcError::Malformed);
+        }
         let mut len = 0usize;
         for &b in &input[2..2 + n] {
             len = (len << 8) | b as usize;
@@ -154,4 +159,29 @@ pub fn format_validity(validity_der: &[u8]) -> String {
         String::from_utf8_lossy(not_before.content),
         String::from_utf8_lossy(not_after.content)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_minimal_long_form_length_rejected() {
+        let content = [0x2au8; 0x80];
+        // Short form, and the long form where the short form would not do.
+        let (tlv, rest) = read_tlv(&[0x04, 0x02, 0x01, 0x02]).unwrap();
+        assert_eq!(tlv.content, &[0x01, 0x02]);
+        assert!(rest.is_empty());
+        let minimal = [&[0x04, 0x81, 0x80][..], &content[..]].concat();
+        let (tlv, rest) = read_tlv(&minimal).unwrap();
+        assert_eq!(tlv.content.len(), 0x80);
+        assert!(rest.is_empty());
+        // A long form for a length below 0x80, and a leading zero length octet.
+        assert!(matches!(
+            read_tlv(&[0x04, 0x81, 0x02, 0x01, 0x02]),
+            Err(MtcError::Malformed)
+        ));
+        let leading_zero = [&[0x04, 0x82, 0x00, 0x80][..], &content[..]].concat();
+        assert!(matches!(read_tlv(&leading_zero), Err(MtcError::Malformed)));
+    }
 }

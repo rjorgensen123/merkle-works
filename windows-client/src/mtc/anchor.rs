@@ -14,6 +14,15 @@ impl TrustAnchorId {
         if bytes.is_empty() || bytes.len() > MAX_TRUST_ANCHOR_ID_BYTES {
             return Err(MtcError::InvalidAnchor);
         }
+        // The content octets of a relative OID: every subidentifier must be complete
+        // (no dangling continuation bit) and minimally encoded, so its first octet is not
+        // 0x80 (X.690 8.19.2); later in a subidentifier 0x80 is a valid octet.
+        for (i, &b) in bytes.iter().enumerate() {
+            let starts_subidentifier = i == 0 || bytes[i - 1] & 0x80 == 0;
+            if b & 0x80 != 0 && (i == bytes.len() - 1 || (b == 0x80 && starts_subidentifier)) {
+                return Err(MtcError::InvalidAnchor);
+            }
+        }
         Ok(Self {
             bytes: bytes.to_vec(),
         })
@@ -81,4 +90,30 @@ fn decode_base128(bytes: &[u8]) -> Vec<u64> {
         }
     }
     arcs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_der_relative_oid_rejected() {
+        // 0x80 inside a subidentifier, after an octet with the continuation bit.
+        let id = TrustAnchorId::from_binary(&[0x81, 0x80, 0x00]).unwrap();
+        assert_eq!(id.to_oid_dotted(), "16384");
+        let id = TrustAnchorId::from_binary(&[0x81, 0xfd, 0x59, 0x01]).unwrap();
+        assert_eq!(id.to_oid_dotted(), "32473.1");
+        // 0x80 as the first octet of a subidentifier, and a dangling continuation bit.
+        for bytes in [
+            &[0x80, 0x01][..],
+            &[0x01, 0x80, 0x01],
+            &[0x81, 0x80],
+            &[0x81],
+        ] {
+            assert!(matches!(
+                TrustAnchorId::from_binary(bytes),
+                Err(MtcError::InvalidAnchor)
+            ));
+        }
+    }
 }

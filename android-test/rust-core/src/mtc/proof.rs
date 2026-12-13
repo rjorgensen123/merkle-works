@@ -111,7 +111,8 @@ impl MtcProof {
             }
             let (sig, r) = sigs_rest.split_at(sig_len);
             sigs_rest = r;
-            let cosigner_id = TrustAnchorId::from_binary(id_bytes)?;
+            let cosigner_id =
+                TrustAnchorId::from_binary(id_bytes).map_err(|_| MtcError::Malformed)?;
             if let Some(p) = &prev
                 && !draft_order_less(p, id_bytes)
             {
@@ -164,4 +165,39 @@ fn draft_order_less(a: &[u8], b: &[u8]) -> bool {
 
 fn is_strictly_ordered(sigs: &[(&[u8], &[u8])]) -> bool {
     sigs.windows(2).all(|w| draft_order_less(w[0].0, w[1].0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wire form of an `MTCProof` for the subtree `[0, 1)` with no inclusion proof and
+    /// one cosignature of two octets from `cosigner_id`.
+    fn proof_bytes_with_cosigner_id(cosigner_id: &[u8]) -> Vec<u8> {
+        let mut sigs = vec![cosigner_id.len() as u8];
+        sigs.extend_from_slice(cosigner_id);
+        sigs.extend_from_slice(&[0x00, 0x02, 0xaa, 0xbb]);
+        let mut out = vec![0x00, 0x00];
+        out.extend_from_slice(&u48(0));
+        out.extend_from_slice(&u48(1));
+        out.extend_from_slice(&[0x00, 0x00]);
+        out.extend_from_slice(&(sigs.len() as u32).to_be_bytes()[1..]);
+        out.extend_from_slice(&sigs);
+        out
+    }
+
+    #[test]
+    fn invalid_cosigner_id_is_malformed() {
+        let proof =
+            MtcProof::decode(&proof_bytes_with_cosigner_id(&[0x81, 0xfd, 0x59, 0x01])).unwrap();
+        assert_eq!(proof.signatures[0].cosigner_id.to_oid_dotted(), "32473.1");
+        // An empty ID, 0x80 as the first octet of a subidentifier, and a dangling
+        // continuation bit.
+        for id in [&[][..], &[0x80, 0x01], &[0x81]] {
+            assert!(matches!(
+                MtcProof::decode(&proof_bytes_with_cosigner_id(id)),
+                Err(MtcError::Malformed)
+            ));
+        }
+    }
 }
