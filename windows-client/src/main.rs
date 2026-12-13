@@ -13,9 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::WebPkiSupportedAlgorithms;
-use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme, StreamOwned};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, RootCertStore,
+    SignatureScheme, StreamOwned,
+};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 
 use crate::mtc::anchor::TrustAnchorId;
@@ -37,6 +41,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const BOOTSTRAP_ANCHORS_PATH: &str = "/test-pki/anchors.txt";
 const BOOTSTRAP_COSIGNER_PUB_PATH: &str = "/test-pki/cosigner-pub.der";
 const MAX_BOOTSTRAP_BODY_BYTES: usize = 16 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+const BODY_PREVIEW_BYTES: usize = 2048;
 const MLDSA65_PUBKEY_LEN: usize = 1952;
 
 /// Embedded fallback copy of the repository's public `test-pki/` anchors and cosigner key,
@@ -50,57 +56,141 @@ struct Args {
     target: Option<String>,
     sni: Option<String>,
     anchors_dir: Option<PathBuf>,
+    ca_bundle: Option<PathBuf>,
     log_id: Option<String>,
     cosigners: Vec<(String, String)>,
     quorum: Option<usize>,
+    bootstrap_test_pki: bool,
+    mtc_only: bool,
     inspect: bool,
+    full_body: bool,
     dump_cert: Option<PathBuf>,
     verify_cert: Option<PathBuf>,
     timeout_secs: u64,
     insecure_skip_tls_sig: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CertMode {
+    #[default]
+    Unknown,
+    Mtc,
+    StandardX509,
+}
+
+#[derive(Clone, Debug)]
+struct X509Summary {
+    sig_alg_oid: String,
+    issuer_der: Vec<u8>,
+    validity_der: Vec<u8>,
+    subject_der: Vec<u8>,
+    spki_alg_oid: String,
+}
+
 #[derive(Default)]
 struct CertReport {
+    mode: CertMode,
     raw_cert_der: Option<Vec<u8>>,
     cert_chain_len: usize,
+    x509_summary: Option<X509Summary>,
+    x509_verified: bool,
+    x509_error: Option<String>,
     inspected: Option<InspectedMtc>,
     verified: Option<VerifiedMtc>,
     mtc_error: Option<MtcError>,
+    needs_demo_bootstrap: bool,
     tls_sig_scheme: Option<SignatureScheme>,
     tls_sig_verified: bool,
 }
 
-struct MtcServerCertVerifier {
+struct HybridCertVerifier {
     anchors: Option<TrustAnchors>,
+    webpki: Option<Arc<WebPkiServerVerifier>>,
     inspect_only: bool,
+    allow_bootstrap: bool,
+    mtc_only: bool,
     insecure_skip_tls_sig: bool,
     algs: WebPkiSupportedAlgorithms,
     report: Arc<Mutex<CertReport>>,
 }
 
-impl std::fmt::Debug for MtcServerCertVerifier {
+impl std::fmt::Debug for HybridCertVerifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MtcServerCertVerifier")
+        f.debug_struct("HybridCertVerifier")
             .field("inspect_only", &self.inspect_only)
             .field("has_anchors", &self.anchors.is_some())
+            .field("has_webpki", &self.webpki.is_some())
+            .field("mtc_only", &self.mtc_only)
             .finish()
     }
 }
 
-impl ServerCertVerifier for MtcServerCertVerifier {
+fn is_demo_pen_id(id: &TrustAnchorId) -> bool {
+    let dotted = id.to_oid_dotted();
+    dotted == "32473" || dotted.starts_with("32473.")
+}
+
+impl ServerCertVerifier for HybridCertVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
-        let mut rep = self.report.lock().unwrap();
-        rep.raw_cert_der = Some(end_entity.as_ref().to_vec());
-        rep.cert_chain_len = 1 + intermediates.len();
+        let summary = parse_x509_summary(end_entity.as_ref()).ok();
+        let is_mtc = summary
+            .as_ref()
+            .is_some_and(|s| s.sig_alg_oid == ID_ALG_MTC_PROOF_OID);
 
+        {
+            let mut rep = self.report.lock().unwrap();
+            rep.raw_cert_der = Some(end_entity.as_ref().to_vec());
+            rep.cert_chain_len = 1 + intermediates.len();
+            rep.x509_summary = summary;
+            rep.mode = if is_mtc {
+                CertMode::Mtc
+            } else {
+                CertMode::StandardX509
+            };
+        }
+
+        if !is_mtc {
+            if self.mtc_only {
+                let msg = "server presented a standard X.509 certificate, but --mtc-only was set";
+                self.report.lock().unwrap().x509_error = Some(msg.to_string());
+                return Err(TlsError::General(msg.into()));
+            }
+            if self.inspect_only {
+                return Ok(ServerCertVerified::assertion());
+            }
+            let Some(webpki) = &self.webpki else {
+                return Err(TlsError::General(
+                    "standard X.509 certificate received, but no WebPKI verifier is configured"
+                        .into(),
+                ));
+            };
+            return match webpki.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            ) {
+                Ok(v) => {
+                    self.report.lock().unwrap().x509_verified = true;
+                    Ok(v)
+                }
+                Err(e) => {
+                    self.report.lock().unwrap().x509_error = Some(e.to_string());
+                    Err(e)
+                }
+            };
+        }
+
+        // Merkle Tree Certificate (`id-alg-mtcProof`) path.
+        let mut rep = self.report.lock().unwrap();
         if let Some(anchors) = &self.anchors {
             match verify_standalone_mtc(end_entity.as_ref(), anchors) {
                 Ok(verified) => {
@@ -109,7 +199,6 @@ impl ServerCertVerifier for MtcServerCertVerifier {
                     Ok(ServerCertVerified::assertion())
                 }
                 Err(err) => {
-                    // Still populate inspection info if parsing/inclusion succeeded.
                     if let Ok(insp) = inspect_mtc(end_entity.as_ref()) {
                         rep.inspected = Some(insp);
                     }
@@ -120,12 +209,26 @@ impl ServerCertVerifier for MtcServerCertVerifier {
         } else {
             match inspect_mtc(end_entity.as_ref()) {
                 Ok(insp) => {
+                    let has_demo_cosigner = insp
+                        .parsed
+                        .proof
+                        .signatures
+                        .iter()
+                        .any(|s| is_demo_pen_id(&s.cosigner_id));
                     rep.inspected = Some(insp);
                     if self.inspect_only {
                         Ok(ServerCertVerified::assertion())
-                    } else {
+                    } else if self.allow_bootstrap || has_demo_cosigner {
+                        rep.needs_demo_bootstrap = true;
                         Err(TlsError::General(
-                            "no trust anchors configured (pass --log-id and --cosigner, or use --inspect)".into(),
+                            "MTC detected with unconfigured demo cosigner; bootstrapping trust anchors"
+                                .into(),
+                        ))
+                    } else {
+                        rep.mtc_error = Some(MtcError::UntrustedCosigner);
+                        Err(TlsError::General(
+                            "untrusted MTC cosigner(s): configure --anchors-dir or --log-id/--cosigner (or --bootstrap-test-pki for demo servers)"
+                                .into(),
                         ))
                     }
                 }
@@ -147,7 +250,7 @@ impl ServerCertVerifier for MtcServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        self.verify_handshake_sig(message, cert, dss)
+        self.verify_handshake_sig(message, cert, dss, false)
     }
 
     fn verify_tls13_signature(
@@ -156,7 +259,7 @@ impl ServerCertVerifier for MtcServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        self.verify_handshake_sig(message, cert, dss)
+        self.verify_handshake_sig(message, cert, dss, true)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -168,19 +271,47 @@ impl ServerCertVerifier for MtcServerCertVerifier {
     }
 }
 
-impl MtcServerCertVerifier {
+impl HybridCertVerifier {
     fn verify_handshake_sig(
         &self,
         message: &[u8],
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
+        is_tls13: bool,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        {
+        let mode = {
             let mut rep = self.report.lock().unwrap();
             rep.tls_sig_scheme = Some(dss.scheme);
+            rep.mode
+        };
+
+        // For standard X.509 certificates, delegate handshake signature verification directly
+        // to WebPkiServerVerifier when available.
+        if mode == CertMode::StandardX509
+            && let Some(webpki) = &self.webpki
+        {
+            let res = if is_tls13 {
+                webpki.verify_tls13_signature(message, cert, dss)
+            } else {
+                webpki.verify_tls12_signature(message, cert, dss)
+            };
+            if res.is_ok() {
+                self.report.lock().unwrap().tls_sig_verified = true;
+                return res;
+            }
+            if self.insecure_skip_tls_sig {
+                eprintln!(
+                    "WARNING: TLS handshake signature ({:?}) did not verify; continuing due to --insecure-skip-tls-sig",
+                    dss.scheme
+                );
+                return Ok(HandshakeSignatureValid::assertion());
+            }
+            return res;
         }
-        let spki_der = extract_spki_from_x509(cert.as_ref())
-            .map_err(|e| TlsError::General(format!("failed to extract SPKI from certificate: {e}")))?;
+
+        let spki_der = extract_spki_from_x509(cert.as_ref()).map_err(|e| {
+            TlsError::General(format!("failed to extract SPKI from certificate: {e}"))
+        })?;
         let (_oid, pk_bytes) = parse_spki(&spki_der)
             .map_err(|e| TlsError::General(format!("failed to parse SPKI: {e}")))?;
 
@@ -221,6 +352,51 @@ impl MtcServerCertVerifier {
     }
 }
 
+/// Extract basic X.509 metadata from any Certificate DER (standard X.509 or MTC).
+fn parse_x509_summary(cert_der: &[u8]) -> Result<X509Summary, MtcError> {
+    let (cert_tlv, rest) = der::read_tlv(cert_der)?;
+    if cert_tlv.tag != der::TAG_SEQUENCE || !rest.is_empty() {
+        return Err(MtcError::InvalidCertificate);
+    }
+    let (tbs_tlv, after_tbs) = der::read_tlv(cert_tlv.content)?;
+    if tbs_tlv.tag != der::TAG_SEQUENCE {
+        return Err(MtcError::InvalidCertificate);
+    }
+    let (sig_alg_tlv, _) = der::read_tlv(after_tbs)?;
+    if sig_alg_tlv.tag != der::TAG_SEQUENCE {
+        return Err(MtcError::InvalidCertificate);
+    }
+    let (oid_tlv, _) = der::read_tlv(sig_alg_tlv.content)?;
+    if oid_tlv.tag != 0x06 {
+        return Err(MtcError::InvalidCertificate);
+    }
+    let sig_alg_oid = der::oid_dotted(oid_tlv.content)?;
+
+    let mut tbs = tbs_tlv.content;
+    if let Ok((tlv, r)) = der::read_tlv(tbs)
+        && tlv.tag == der::TAG_CTX_0
+    {
+        tbs = r;
+    }
+    // Skip serialNumber and TBSCertificate.signature.
+    let (_, r) = der::read_tlv(tbs)?;
+    let (_, r) = der::read_tlv(r)?;
+    let (issuer_tlv, r) = der::read_tlv(r)?;
+    let (validity_tlv, r) = der::read_tlv(r)?;
+    let (subject_tlv, r) = der::read_tlv(r)?;
+    let (spki_tlv, _) = der::read_tlv(r)?;
+    let spki_der = der::tlv(spki_tlv.tag, spki_tlv.content);
+    let (spki_alg_oid, _) = parse_spki(&spki_der)?;
+
+    Ok(X509Summary {
+        sig_alg_oid,
+        issuer_der: der::tlv(issuer_tlv.tag, issuer_tlv.content),
+        validity_der: der::tlv(validity_tlv.tag, validity_tlv.content),
+        subject_der: der::tlv(subject_tlv.tag, subject_tlv.content),
+        spki_alg_oid,
+    })
+}
+
 /// Extract the `SubjectPublicKeyInfo` DER TLV from any X.509 Certificate (MTC or standard).
 fn extract_spki_from_x509(cert_der: &[u8]) -> Result<Vec<u8>, MtcError> {
     let (cert_tlv, rest) = der::read_tlv(cert_der)?;
@@ -237,7 +413,6 @@ fn extract_spki_from_x509(cert_der: &[u8]) -> Result<Vec<u8>, MtcError> {
     {
         tbs = r;
     }
-    // serialNumber, signature, issuer, validity, subject
     for _ in 0..5 {
         let (_, r) = der::read_tlv(tbs)?;
         tbs = r;
@@ -247,6 +422,55 @@ fn extract_spki_from_x509(cert_der: &[u8]) -> Result<Vec<u8>, MtcError> {
         return Err(MtcError::InvalidCertificate);
     }
     Ok(der::tlv(der::TAG_SEQUENCE, spki.content))
+}
+
+fn build_webpki_verifier(
+    provider: &Arc<CryptoProvider>,
+    ca_bundle: Option<&Path>,
+) -> Result<Arc<WebPkiServerVerifier>, String> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    if let Some(path) = ca_bundle {
+        let pem_text = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read --ca-bundle {}: {e}", path.display()))?;
+        let certs = decode_all_pem_certs(&pem_text)?;
+        let (added, _ignored) = roots.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err(format!(
+                "no valid X.509 CA certificates found in {}",
+                path.display()
+            ));
+        }
+    }
+
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+        .build()
+        .map_err(|e| format!("failed to build WebPKI verifier: {e}"))
+}
+
+fn decode_all_pem_certs(pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+    let mut certs = Vec::new();
+    let mut in_cert = false;
+    let mut b64 = String::new();
+    for line in pem.lines() {
+        let l = line.trim();
+        if l == "-----BEGIN CERTIFICATE-----" {
+            in_cert = true;
+            b64.clear();
+            continue;
+        }
+        if l == "-----END CERTIFICATE-----" && in_cert {
+            in_cert = false;
+            let der = decode_base64(&b64).ok_or("invalid base64 in --ca-bundle PEM")?;
+            certs.push(CertificateDer::from(der));
+            continue;
+        }
+        if in_cert {
+            b64.push_str(l);
+        }
+    }
+    Ok(certs)
 }
 
 fn print_usage() {
@@ -260,15 +484,18 @@ USAGE:
 
 OPTIONS:
   --sni <name>               Override TLS SNI and HTTP Host header
-  --anchors-dir <dir>        Load trust anchors from <dir>/anchors.txt + cosigner key
-                             instead of fetching /test-pki/{{anchors.txt,cosigner-pub.der}}
-  --log-id <oid|hex>         Override issuance log trust anchor ID (e.g. 32473.100.0.1)
+  --anchors-dir <dir>        Load MTC trust anchors from <dir>/anchors.txt + cosigner key
+  --ca-bundle <pem>          Add extra X.509 root CA certificates (PEM) for standard X.509
+  --log-id <oid|hex>         Override MTC issuance log trust anchor ID (e.g. 32473.100.0.1)
   --cosigner <oid|hex>=<key> Override trusted ML-DSA-65 cosigner(s) (repeatable).
                              <key> is a file path (raw 1952B, hex, or PEM/DER SPKI)
                              or an inline hex string.
   --quorum <n>               Override required trusted cosignatures
-  --inspect                  Connect and inspect the server's MTC without bootstrapping
-                             or verifying cosignatures against trusted keys
+  --bootstrap-test-pki       Allow fetching /test-pki/{{anchors.txt,cosigner-pub.der}}
+                             when a server presents an unconfigured MTC
+  --mtc-only                 Reject standard X.509 certificates (require id-alg-mtcProof)
+  --inspect                  Inspect MTC or standard X.509 without enforcing trust anchors
+  --full-body                Print the entire HTTP response body without truncation
   --dump-cert <path>         Save the server's leaf certificate DER to <path>
   --verify-cert <path>       Offline verify/inspect a DER or PEM certificate file
   --timeout <secs>           Socket timeout in seconds (default: 10)
@@ -277,8 +504,9 @@ OPTIONS:
   -h, --help                 Show this help
 
 EXAMPLES:
+  mtc-client https://www.cloudflare.com
   mtc-client https://mtc.test:18443
-  mtc-client https://mtc.test:18443 --inspect
+  mtc-client https://mtc.test:18443 --mtc-only
   mtc-client https://mtc.test:18443 --anchors-dir test-pki
   mtc-client --verify-cert test-pki/mtc.der
 ",
@@ -291,10 +519,14 @@ fn parse_args() -> Result<Args, String> {
         target: None,
         sni: None,
         anchors_dir: None,
+        ca_bundle: None,
         log_id: None,
         cosigners: Vec::new(),
         quorum: None,
+        bootstrap_test_pki: false,
+        mtc_only: false,
         inspect: false,
+        full_body: false,
         dump_cert: None,
         verify_cert: None,
         timeout_secs: 10,
@@ -318,6 +550,11 @@ fn parse_args() -> Result<Args, String> {
                     it.next().ok_or("--anchors-dir requires a directory path")?,
                 ));
             }
+            "--ca-bundle" => {
+                args.ca_bundle = Some(PathBuf::from(
+                    it.next().ok_or("--ca-bundle requires a PEM file path")?,
+                ));
+            }
             "--log-id" => args.log_id = Some(it.next().ok_or("--log-id requires a value")?),
             "--cosigner" => {
                 let spec = it.next().ok_or("--cosigner requires <oid>=<key>")?;
@@ -330,7 +567,10 @@ fn parse_args() -> Result<Args, String> {
                 let v = it.next().ok_or("--quorum requires a number")?;
                 args.quorum = Some(v.parse().map_err(|_| "--quorum must be a positive integer")?);
             }
+            "--bootstrap-test-pki" => args.bootstrap_test_pki = true,
+            "--mtc-only" => args.mtc_only = true,
             "--inspect" => args.inspect = true,
+            "--full-body" => args.full_body = true,
             "--dump-cert" => {
                 args.dump_cert = Some(PathBuf::from(
                     it.next().ok_or("--dump-cert requires a file path")?,
@@ -717,9 +957,12 @@ fn fetch_bootstrap_file(
 
     let provider = rustls_rustcrypto::provider();
     let report = Arc::new(Mutex::new(CertReport::default()));
-    let verifier = Arc::new(MtcServerCertVerifier {
+    let verifier = Arc::new(HybridCertVerifier {
         anchors: None,
+        webpki: None,
         inspect_only: true,
+        allow_bootstrap: false,
+        mtc_only: false,
         insecure_skip_tls_sig,
         algs: provider.signature_verification_algorithms,
         report,
@@ -1027,6 +1270,95 @@ fn run_offline(
     }
 }
 
+struct HttpsGetResult {
+    proto: Option<rustls::ProtocolVersion>,
+    cipher: Option<rustls::CipherSuite>,
+    response: Vec<u8>,
+}
+
+fn execute_https_get(
+    sock_addr: std::net::SocketAddr,
+    server_name: ServerName<'static>,
+    host_header: &str,
+    path: &str,
+    timeout: Duration,
+    provider: &Arc<CryptoProvider>,
+    verifier: Arc<HybridCertVerifier>,
+) -> Result<HttpsGetResult, String> {
+    let config = ClientConfig::builder_with_provider(Arc::clone(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS config error: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+
+    let tcp = TcpStream::connect_timeout(&sock_addr, timeout)
+        .map_err(|e| format!("TCP connect to {sock_addr} failed: {e}"))?;
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
+
+    let conn = ClientConnection::new(Arc::new(config), server_name)
+        .map_err(|e| format!("TLS client init failed: {e}"))?;
+    let mut tls = StreamOwned::new(conn, tcp);
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: mtc-windows-client/{VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(req.as_bytes())
+        .and_then(|_| tls.flush())
+        .map_err(|e| format!("TLS handshake / HTTP write failed: {e}"))?;
+
+    let proto = tls.conn.protocol_version();
+    let cipher = tls.conn.negotiated_cipher_suite().map(|c| c.suite());
+    let response = read_bounded(&mut tls, MAX_HTTP_RESPONSE_BYTES)?;
+    Ok(HttpsGetResult {
+        proto,
+        cipher,
+        response,
+    })
+}
+
+fn dump_cert_if_requested(args: &Args, rep: &CertReport) {
+    if let (Some(dump_path), Some(cert_der)) = (&args.dump_cert, &rep.raw_cert_der) {
+        if let Err(e) = fs::write(dump_path, cert_der) {
+            eprintln!("WARNING: failed to write {}: {e}", dump_path.display());
+        } else {
+            println!(
+                "Saved leaf certificate DER ({} bytes) to {}",
+                cert_der.len(),
+                dump_path.display()
+            );
+        }
+    }
+}
+
+fn print_http_response(response: &[u8], full_body: bool) {
+    println!("=== HTTP Response ({} bytes) ===", response.len());
+    if full_body || response.len() <= BODY_PREVIEW_BYTES {
+        println!("{}", String::from_utf8_lossy(response));
+        return;
+    }
+    if let Some(sep) = response.windows(4).position(|w| w == b"\r\n\r\n") {
+        let headers = String::from_utf8_lossy(&response[..sep]);
+        let body = &response[sep + 4..];
+        println!("{headers}\r\n");
+        let preview_len = body.len().min(BODY_PREVIEW_BYTES);
+        println!("{}", String::from_utf8_lossy(&body[..preview_len]));
+        if body.len() > preview_len {
+            println!(
+                "... [body truncated: showed {preview_len} of {} bytes; pass --full-body to print all]",
+                body.len()
+            );
+        }
+    } else {
+        println!(
+            "{}\n... [truncated: showed {BODY_PREVIEW_BYTES} of {} bytes; pass --full-body to print all]",
+            String::from_utf8_lossy(&response[..BODY_PREVIEW_BYTES]),
+            response.len()
+        );
+    }
+}
+
 fn run_network(args: &Args) -> Result<(), String> {
     let target_str = args
         .target
@@ -1054,110 +1386,143 @@ fn run_network(args: &Args) -> Result<(), String> {
         .next()
         .ok_or_else(|| format!("no socket address resolved for '{addr_str}'"))?;
 
-    let has_manual = args.anchors_dir.is_some()
-        || args.log_id.is_some()
-        || !args.cosigners.is_empty()
-        || args.quorum.is_some();
+    let provider = Arc::new(rustls_rustcrypto::provider());
+    let webpki = build_webpki_verifier(&provider, args.ca_bundle.as_deref())?;
 
-    let (anchors, anchors_desc) = if args.inspect && !has_manual {
-        (None, "skipped (--inspect)".to_string())
-    } else if let Some((direct, desc)) = resolve_direct_cli_anchors(args)? {
-        (Some(direct), desc)
+    // Determine any explicitly pre-configured MTC anchors (no network bootstrap yet!).
+    let mut configured_anchors: Option<(TrustAnchors, String)> = None;
+    if let Some((direct, desc)) = resolve_direct_cli_anchors(args)? {
+        configured_anchors = Some((direct, desc));
     } else if let Some(dir) = &args.anchors_dir {
         let (base, source) = load_anchors_from_dir(dir)?;
-        let (final_anchors, desc) = apply_cli_overrides(args, base, source)?;
-        (Some(final_anchors), desc)
-    } else {
-        let (base, source) = bootstrap_anchors_over_https(
-            sock_addr,
-            &server_name,
-            &host_header,
-            timeout,
-            args.insecure_skip_tls_sig,
-        )?;
-        let (final_anchors, desc) = apply_cli_overrides(args, base, source)?;
-        (Some(final_anchors), desc)
-    };
+        configured_anchors = Some(apply_cli_overrides(args, base, source)?);
+    }
 
-    let inspect_only = anchors.is_none();
-    let provider = rustls_rustcrypto::provider();
+    let inspect_only = args.inspect && configured_anchors.is_none();
+    let initial_anchors_desc = configured_anchors
+        .as_ref()
+        .map(|(_, d)| d.clone())
+        .unwrap_or_else(|| {
+            if inspect_only {
+                "skipped (--inspect)".to_string()
+            } else {
+                "auto (WebPKI for X.509; MTC anchors or demo bootstrap for MTC)".to_string()
+            }
+        });
+
+    println!("Connecting to {addr_str} (SNI={sni_str}, path={path}) ...");
+    println!("Trust Policy        : {initial_anchors_desc}");
+
     let report = Arc::new(Mutex::new(CertReport::default()));
-    let verifier = Arc::new(MtcServerCertVerifier {
-        anchors,
+    let verifier = Arc::new(HybridCertVerifier {
+        anchors: configured_anchors.as_ref().map(|(a, _)| a.clone()),
+        webpki: Some(Arc::clone(&webpki)),
         inspect_only,
+        allow_bootstrap: args.bootstrap_test_pki,
+        mtc_only: args.mtc_only,
         insecure_skip_tls_sig: args.insecure_skip_tls_sig,
         algs: provider.signature_verification_algorithms,
         report: Arc::clone(&report),
     });
 
-    let config = ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS config error: {e}"))?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+    match execute_https_get(
+        sock_addr,
+        server_name.clone(),
+        &host_header,
+        &path,
+        timeout,
+        &provider,
+        verifier,
+    ) {
+        Ok(res) => {
+            let rep = report.lock().unwrap();
+            dump_cert_if_requested(args, &rep);
+            println!("TLS Handshake       : {:?} / {:?}", res.proto, res.cipher);
+            print_report(&rep, inspect_only, false);
+            print_http_response(&res.response, args.full_body);
+            Ok(())
+        }
+        Err(first_err) => {
+            let needs_bootstrap = {
+                let rep = report.lock().unwrap();
+                rep.needs_demo_bootstrap
+            };
+            if !needs_bootstrap {
+                let rep = report.lock().unwrap();
+                dump_cert_if_requested(args, &rep);
+                print_report(&rep, inspect_only, false);
+                return Err(first_err);
+            }
 
-    println!("Connecting to {addr_str} (SNI={sni_str}, path={path}) ...");
-    println!("Trust Anchors       : {anchors_desc}");
-    let tcp = TcpStream::connect_timeout(&sock_addr, timeout)
-        .map_err(|e| format!("TCP connect to {addr_str} failed: {e}"))?;
-    tcp.set_read_timeout(Some(timeout)).ok();
-    tcp.set_write_timeout(Some(timeout)).ok();
+            // Server presented an MTC (`id-alg-mtcProof`) with a demo cosigner (PEN 32473.*)
+            // or `--bootstrap-test-pki` was set. Fetch strictly `/test-pki/anchors.txt` and
+            // `/test-pki/cosigner-pub.der`, then verify the MTC on a fresh TLS connection.
+            let (base, source) = bootstrap_anchors_over_https(
+                sock_addr,
+                &server_name,
+                &host_header,
+                timeout,
+                args.insecure_skip_tls_sig,
+            )?;
+            let (bootstrapped_anchors, anchors_desc) = apply_cli_overrides(args, base, source)?;
+            println!("Trust Anchors       : {anchors_desc}");
 
-    let conn = ClientConnection::new(Arc::new(config), server_name)
-        .map_err(|e| format!("TLS client init failed: {e}"))?;
-    let mut tls = StreamOwned::new(conn, tcp);
+            let report2 = Arc::new(Mutex::new(CertReport::default()));
+            let verifier2 = Arc::new(HybridCertVerifier {
+                anchors: Some(bootstrapped_anchors),
+                webpki: Some(Arc::clone(&webpki)),
+                inspect_only: false,
+                allow_bootstrap: false,
+                mtc_only: true,
+                insecure_skip_tls_sig: args.insecure_skip_tls_sig,
+                algs: provider.signature_verification_algorithms,
+                report: Arc::clone(&report2),
+            });
 
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: mtc-windows-client/{VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    );
-
-    let handshake_and_write = tls.write_all(req.as_bytes()).and_then(|_| tls.flush());
-
-    // Dump cert if requested even if handshake/verification failed.
-    {
-        let rep = report.lock().unwrap();
-        if let (Some(dump_path), Some(cert_der)) = (&args.dump_cert, &rep.raw_cert_der) {
-            if let Err(e) = fs::write(dump_path, cert_der) {
-                eprintln!("WARNING: failed to write {}: {e}", dump_path.display());
-            } else {
-                println!("Saved leaf certificate DER ({} bytes) to {}", cert_der.len(), dump_path.display());
+            match execute_https_get(
+                sock_addr,
+                server_name,
+                &host_header,
+                &path,
+                timeout,
+                &provider,
+                verifier2,
+            ) {
+                Ok(res) => {
+                    let rep = report2.lock().unwrap();
+                    dump_cert_if_requested(args, &rep);
+                    println!("TLS Handshake       : {:?} / {:?}", res.proto, res.cipher);
+                    print_report(&rep, false, true);
+                    print_http_response(&res.response, args.full_body);
+                    Ok(())
+                }
+                Err(err2) => {
+                    let rep = report2.lock().unwrap();
+                    dump_cert_if_requested(args, &rep);
+                    print_report(&rep, false, true);
+                    Err(err2)
+                }
             }
         }
     }
-
-    if let Err(e) = handshake_and_write {
-        let rep = report.lock().unwrap();
-        print_report(&rep, inspect_only);
-        return Err(format!("TLS handshake / HTTP write failed: {e}"));
-    }
-
-    let proto = tls.conn.protocol_version();
-    let cipher = tls.conn.negotiated_cipher_suite();
-
-    let mut response = Vec::new();
-    match tls.read_to_end(&mut response) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !response.is_empty() => {}
-        Err(e) => {
-            if response.is_empty() {
-                return Err(format!("TLS read failed: {e}"));
-            }
-        }
-    }
-
-    println!("TLS Handshake       : {:?} / {:?}", proto, cipher.map(|c| c.suite()));
-    {
-        let rep = report.lock().unwrap();
-        print_report(&rep, inspect_only);
-    }
-
-    println!("=== HTTP Response ({} bytes) ===", response.len());
-    println!("{}", String::from_utf8_lossy(&response));
-    Ok(())
 }
 
-fn print_report(rep: &CertReport, inspect_only: bool) {
+fn print_x509_summary(summary: &X509Summary) {
+    println!("=== Standard X.509 Certificate ===");
+    println!("  Signature Algorithm : {}", summary.sig_alg_oid);
+    println!("  Issuer              : {}", der::format_dn(&summary.issuer_der));
+    println!("  Subject             : {}", der::format_dn(&summary.subject_der));
+    println!("  Validity            : {}", der::format_validity(&summary.validity_der));
+    println!("  SPKI Algorithm OID  : {}", summary.spki_alg_oid);
+}
+
+fn print_report(rep: &CertReport, inspect_only: bool, used_demo_bootstrap: bool) {
+    let mode_label = match rep.mode {
+        CertMode::Mtc => "Merkle Tree Certificate (id-alg-mtcProof)",
+        CertMode::StandardX509 => "Standard X.509 (WebPKI)",
+        CertMode::Unknown => "Unknown",
+    };
+    println!("Certificate Mode    : {mode_label}");
     println!("Certificates sent   : {}", rep.cert_chain_len);
     if let Some(scheme) = rep.tls_sig_scheme {
         println!(
@@ -1170,26 +1535,49 @@ fn print_report(rep: &CertReport, inspect_only: bool) {
             }
         );
     }
-    if let Some(insp) = &rep.inspected {
-        print_inspected(insp);
-    } else if let Some(raw) = &rep.raw_cert_der {
-        println!(
-            "Leaf certificate    : {} bytes (not a valid MTC: {:?})",
-            raw.len(),
-            rep.mtc_error
-        );
-    }
-    if let Some(ver) = &rep.verified {
-        println!(
-            "MTC VERIFICATION    : OK ({} trusted cosignature(s) verified)",
-            ver.verified_cosigners.len()
-        );
-    } else if inspect_only {
-        println!(
-            "MTC VERIFICATION    : SKIPPED (inspect mode; pass --log-id and --cosigner to verify cosignatures)"
-        );
-    } else if let Some(err) = &rep.mtc_error {
-        println!("MTC VERIFICATION    : FAILED ({err})");
+
+    match rep.mode {
+        CertMode::StandardX509 => {
+            if let Some(summary) = &rep.x509_summary {
+                print_x509_summary(summary);
+            }
+            if rep.x509_verified {
+                println!("X.509 VERIFICATION  : OK (verified via WebPKI root store)");
+            } else if inspect_only {
+                println!("X.509 VERIFICATION  : SKIPPED (--inspect)");
+            } else if let Some(err) = &rep.x509_error {
+                println!("X.509 VERIFICATION  : FAILED ({err})");
+            }
+        }
+        CertMode::Mtc => {
+            if let Some(insp) = &rep.inspected {
+                print_inspected(insp);
+            }
+            if let Some(ver) = &rep.verified {
+                if used_demo_bootstrap {
+                    println!(
+                        "MTC VERIFICATION    : OK ({} trusted cosignature(s) verified; demo TOFU bootstrap)",
+                        ver.verified_cosigners.len()
+                    );
+                } else {
+                    println!(
+                        "MTC VERIFICATION    : OK ({} trusted cosignature(s) verified)",
+                        ver.verified_cosigners.len()
+                    );
+                }
+            } else if inspect_only {
+                println!(
+                    "MTC VERIFICATION    : SKIPPED (inspect mode; omit --inspect to verify)"
+                );
+            } else if let Some(err) = &rep.mtc_error {
+                println!("MTC VERIFICATION    : FAILED ({err})");
+            }
+        }
+        CertMode::Unknown => {
+            if let Some(raw) = &rep.raw_cert_der {
+                println!("Leaf certificate    : {} bytes", raw.len());
+            }
+        }
     }
 }
 
@@ -1292,6 +1680,14 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
         assert_eq!(verified.verified_cosigners.len(), 1);
     }
 
+    #[test]
+    fn demo_pen_detection_matches_rfc5612_only() {
+        assert!(is_demo_pen_id(&TrustAnchorId::from_oid_dotted("32473.1").unwrap()));
+        assert!(is_demo_pen_id(&TrustAnchorId::from_oid_dotted("32473.100.0.1").unwrap()));
+        assert!(!is_demo_pen_id(&TrustAnchorId::from_oid_dotted("44363.1").unwrap()));
+        assert!(!is_demo_pen_id(&TrustAnchorId::from_oid_dotted("324730.1").unwrap()));
+    }
+
     #[cfg(has_embedded_test_pki)]
     #[test]
     fn manual_cli_overrides_replace_defaults() {
@@ -1300,13 +1696,17 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
             target: None,
             sni: None,
             anchors_dir: Some(test_pki.clone()),
+            ca_bundle: None,
             log_id: Some("32473.100.0.1".to_string()),
             cosigners: vec![(
                 "81fd5901".to_string(),
                 test_pki.join("cosigner-pub.der").to_string_lossy().into_owned(),
             )],
             quorum: Some(1),
+            bootstrap_test_pki: false,
+            mtc_only: false,
             inspect: false,
+            full_body: false,
             dump_cert: None,
             verify_cert: None,
             timeout_secs: 10,
