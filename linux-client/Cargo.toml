@@ -1,0 +1,27 @@
+[package]
+name = "mtc-linux-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+authors = ["Roger Jørgensen <rogerj@gmail.com>"]
+repository = "https://github.com/rjorgensen123/merkle-works"
+description = "Linux test client for Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs-09), built on the mtc-works crate itself. Modes: demo, mtc, x509."
+keywords = ["merkle", "mtc", "x509", "tls", "post-quantum"]
+categories = ["command-line-utilities", "cryptography", "network-programming"]
+publish = false
+
+[[bin]]
+name = "mtc-linux-client"
+path = "src/main.rs"
+
+[dependencies]
+# The crate under test, at the repository root.
+mtc-works = { path = ".." }
+# Same pins as the root crate / test-httpserver.
+krypto = "=0.10.0-rc4"
+rustls-pki-types = "1.15.1"
+# TLS with the same provider choice as nettls (aws-lc-rs); works natively on Linux.
+rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs", "std", "logging", "tls12"] }
+# System root store for the plain-X.509 mode.
+rustls-native-certs = "0.8"

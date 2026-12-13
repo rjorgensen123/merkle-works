@@ -1,0 +1,1098 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! mtc-linux-client — Linux test client for Merkle Tree Certificates, built on the
+//! mtc-works crate itself (same logic as the windows-client, but links the real crate).
+//!
+//! Three modes:
+//! - `demo`  — our own files: demo trust anchors from the embedded test-pki copy,
+//!   `--anchors-dir`, or bootstrapped over TLS from the origin's allowlisted
+//!   `/test-pki/` paths; then a verified TLS connection checking the standalone MTC
+//!   (cosigner quorum), the subject CN against the SNI name, and the validity window.
+//! - `mtc`   — any host on the internet: reads the presented certificate; if it is an
+//!   MTC (id-alg-mtcProof) it parses and shows the proof and verifies cosignatures when
+//!   the origin publishes anchors; if not, falls back to the X.509 view.
+//! - `x509`  — plain certificate: HTTPS GET verified against the system root store,
+//!   printing the certificate chain.
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use merkle_works::{
+    MAX_SUBTREE_INDEX, ParsedMtc, TrustAnchorId, TrustAnchors, TrustedCosigner, VerifiedMtc,
+};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::WebPkiSupportedAlgorithms;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{
+    ClientConfig, ClientConnection, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
+    StreamOwned,
+};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const EMBEDDED_ANCHORS_TXT: &str = include_str!("../../test-pki/anchors.txt");
+const EMBEDDED_COSIGNER_PUB_DER: &[u8] = include_bytes!("../../test-pki/cosigner-pub.der");
+#[cfg(test)]
+const EMBEDDED_MTC_DER: &[u8] = include_bytes!("../../test-pki/mtc.der");
+const BOOTSTRAP_ANCHORS_PATH: &str = "/test-pki/anchors.txt";
+const BOOTSTRAP_COSIGNER_PUB_PATH: &str = "/test-pki/cosigner-pub.der";
+const MAX_BODY_BYTES: usize = 64 * 1024;
+const MLDSA65_PUBKEY_LEN: usize = 1952;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Demo,
+    Mtc,
+    X509,
+}
+
+struct Args {
+    mode: Mode,
+    target: Option<String>,
+    sni: Option<String>,
+    path: Option<String>,
+    anchors_dir: Option<PathBuf>,
+    timeout_secs: u64,
+    no_name_check: bool,
+    no_time_check: bool,
+}
+
+fn print_usage() {
+    eprintln!(
+        "mtc-linux-client {VERSION} — MTC test client (built on mtc-works)\n\
+         \n\
+         USAGE:\n\
+         \x20 mtc-linux-client demo  [host[:port][/path]] [options]\n\
+         \x20 mtc-linux-client mtc   <host[:port][/path]>     [options]\n\
+         \x20 mtc-linux-client x509  <host[:port][/path]>     [options]\n\
+         \n\
+         MODES:\n\
+         \x20 demo   our own files: demo anchors (embedded test-pki, --anchors-dir, or\n\
+         \x20        bootstrapped from the origin's /test-pki/), then a verified TLS\n\
+         \x20        connection checking the standalone MTC, the subject CN vs SNI, and\n\
+         \x20        the validity window. Default target: 127.0.0.1:18443 (the demo server);\n\
+         \x20        the demo certificate is issued for 'mtc.test', so use --sni mtc.test.\n\
+         \x20 mtc    any internet host (default port 443): reads the presented cert;\n\
+         \x20        if it is an MTC, shows the proof and verifies cosignatures when the\n\
+         \x20        origin publishes anchors; otherwise falls back to the x509 view.\n\
+         \x20 x509   plain certificate: HTTPS GET verified against the system roots,\n\
+         \x20        prints the certificate chain.\n\
+         \n\
+         OPTIONS:\n\
+         \x20 --sni NAME                SNI / Host header override\n\
+         \x20 --path PATH               HTTP path (default /)\n\
+         \x20 --anchors-dir DIR         load anchors.txt + cosigner-pub.der from DIR\n\
+         \x20 --timeout N               per-socket timeout in seconds (default 15)\n\
+         \x20 --insecure-no-name-check  skip the CN vs SNI check (MTC modes)\n\
+         \x20 --insecure-no-time-check  skip the validity-window check (MTC modes)\n\
+         \x20 -h, --help                this text"
+    );
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut mode = None;
+    let mut target = None;
+    let mut args = Args {
+        mode: Mode::Demo,
+        target: None,
+        sni: None,
+        path: None,
+        anchors_dir: None,
+        timeout_secs: 15,
+        no_name_check: false,
+        no_time_check: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-h" | "--help" => return Err("help".to_string()),
+            "demo" | "mtc" | "x509" if mode.is_none() => {
+                mode = Some(match a.as_str() {
+                    "demo" => Mode::Demo,
+                    "mtc" => Mode::Mtc,
+                    _ => Mode::X509,
+                });
+            }
+            "--sni" => args.sni = Some(it.next().ok_or("--sni needs a value")?),
+            "--path" => args.path = Some(it.next().ok_or("--path needs a value")?),
+            "--anchors-dir" => {
+                args.anchors_dir = Some(PathBuf::from(
+                    it.next().ok_or("--anchors-dir needs a value")?,
+                ))
+            }
+            "--timeout" => {
+                args.timeout_secs = it
+                    .next()
+                    .ok_or("--timeout needs a value")?
+                    .parse()
+                    .map_err(|_| "--timeout needs a number".to_string())?
+            }
+            "--insecure-no-name-check" => args.no_name_check = true,
+            "--insecure-no-time-check" => args.no_time_check = true,
+            _ if a.starts_with("--") => return Err(format!("unknown option '{a}'")),
+            _ if target.is_none() => target = Some(a),
+            _ => return Err(format!("unexpected argument '{a}'")),
+        }
+    }
+    args.mode = mode.ok_or("missing mode (demo | mtc | x509)")?;
+    args.target = Some(match target {
+        Some(t) => t,
+        None if args.mode == Mode::Demo => "127.0.0.1:18443".to_string(),
+        None => {
+            return Err(
+                "missing target host[:port] (demo defaults to 127.0.0.1:18443)".to_string(),
+            );
+        }
+    });
+    Ok(args)
+}
+
+fn parse_target(raw: &str, default_port: u16) -> Result<(String, u16, String), String> {
+    let (hp, path) = match raw.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (raw, "/".to_string()),
+    };
+    let (host, port) = match hp.split_once(':') {
+        Some((h, p)) => (
+            h.to_string(),
+            p.parse::<u16>()
+                .map_err(|_| format!("bad port in '{raw}'"))?,
+        ),
+        None => (hp.to_string(), default_port),
+    };
+    if host.is_empty() {
+        return Err("empty host".to_string());
+    }
+    Ok((host, port, path))
+}
+
+fn server_name_of(sni: &str) -> Result<ServerName<'static>, String> {
+    if let Ok(ip) = sni.parse::<IpAddr>() {
+        return Ok(ServerName::IpAddress(ip.into()));
+    }
+    ServerName::try_from(sni.to_string()).map_err(|_| format!("invalid server name '{sni}'"))
+}
+
+// ── Minimal DER reader (read-only, for the small extractions below) ──────────
+
+fn read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    if input.len() < 2 {
+        return None;
+    }
+    let tag = input[0];
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    let first = input[1];
+    let (len, rest) = if first & 0x80 == 0 {
+        (first as usize, &input[2..])
+    } else {
+        let n = (first & 0x7f) as usize;
+        if n == 0 || n > 4 || input.len() < 2 + n {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &input[2..2 + n] {
+            len = (len << 8) | b as usize;
+        }
+        (len, &input[2 + n..])
+    };
+    if rest.len() < len {
+        return None;
+    }
+    Some((tag, &rest[..len], &rest[len..]))
+}
+
+/// The first commonName (2.5.4.3) attribute value of a DER `Name`.
+fn extract_cn(name_der: &[u8]) -> Option<String> {
+    let (tag, content, _) = read_tlv(name_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let mut rest = content;
+    while let Some((tag, set, r)) = read_tlv(rest) {
+        if tag != 0x31 {
+            break;
+        }
+        rest = r;
+        let mut s = set;
+        while let Some((tag, atv, r)) = read_tlv(s) {
+            if tag != 0x30 {
+                break;
+            }
+            s = r;
+            if let Some((otag, oid, r2)) = read_tlv(atv)
+                && otag == 0x06
+                && oid == [0x55, 0x04, 0x03]
+                && let Some((vtag, val, _)) = read_tlv(r2)
+                && matches!(vtag, 0x0c | 0x13 | 0x14 | 0x16)
+            {
+                return String::from_utf8(val.to_vec()).ok();
+            }
+        }
+    }
+    None
+}
+
+/// notBefore/notAfter of a DER `Validity` as unix seconds.
+fn parse_validity(validity_der: &[u8]) -> Option<(u64, u64)> {
+    let (tag, content, _) = read_tlv(validity_der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (t1, c1, r) = read_tlv(content)?;
+    let (t2, c2, _) = read_tlv(r)?;
+    Some((time_to_unix(t1, c1)?, time_to_unix(t2, c2)?))
+}
+
+fn time_to_unix(tag: u8, s: &[u8]) -> Option<u64> {
+    let s = std::str::from_utf8(s).ok()?;
+    let (y, rest) = match tag {
+        0x17 if s.len() >= 13 && s.as_bytes()[12] == b'Z' => {
+            let yy: u32 = s[..2].parse().ok()?;
+            (
+                (if yy < 50 { 2000 + yy } else { 1900 + yy }) as i64,
+                &s[2..12],
+            )
+        }
+        0x18 if s.len() >= 15 && s.as_bytes()[14] == b'Z' => {
+            (s[..4].parse::<i64>().ok()?, &s[4..14])
+        }
+        _ => return None,
+    };
+    let mo: i64 = rest[..2].parse().ok()?;
+    let d: i64 = rest[2..4].parse().ok()?;
+    let h: i64 = rest[4..6].parse().ok()?;
+    let mi: i64 = rest[6..8].parse().ok()?;
+    let sec: i64 = rest[8..10].parse().ok()?;
+    let days = days_from_civil(y, mo, d);
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + sec).ok()
+}
+
+/// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+// ── Trust anchors ────────────────────────────────────────────────────────────
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_anchor_id(s: &str) -> Result<TrustAnchorId, String> {
+    if let Some(bytes) = decode_hex(s) {
+        return TrustAnchorId::from_binary(&bytes).map_err(|e| format!("bad hex anchor id: {e}"));
+    }
+    TrustAnchorId::from_oid_dotted(s).map_err(|e| format!("bad dotted anchor id: {e}"))
+}
+
+/// Parse an anchors.txt (log_id, cosigner_id, quorum; comments with #).
+fn parse_anchors_txt(text: &str) -> Result<(TrustAnchorId, TrustAnchorId, usize), String> {
+    let mut log_id = None;
+    let mut cosigner_id = None;
+    let mut quorum = None;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (k, v) = line
+            .split_once('=')
+            .ok_or_else(|| format!("bad line: '{line}'"))?;
+        match k.trim() {
+            "log_id" => log_id = Some(parse_anchor_id(v.trim())?),
+            "cosigner_id" => cosigner_id = Some(parse_anchor_id(v.trim())?),
+            "quorum" => quorum = Some(v.trim().parse::<usize>().map_err(|_| "bad quorum")?),
+            _ => {} // cosigner_public_key, sample_certificate: file names, read separately
+        }
+    }
+    Ok((
+        log_id.ok_or("no log_id")?,
+        cosigner_id.ok_or("no cosigner_id")?,
+        quorum.ok_or("no quorum")?,
+    ))
+}
+
+/// The raw ML-DSA-65 public key out of its SPKI (SEQUENCE { AlgorithmIdentifier, BIT STRING }).
+fn extract_mldsa65_pub_from_spki(spki_der: &[u8]) -> Result<Vec<u8>, String> {
+    let (tag, content, rest) = read_tlv(spki_der).ok_or("short spki")?;
+    if tag != 0x30 || !rest.is_empty() {
+        return Err("spki is not one SEQUENCE".to_string());
+    }
+    let (atag, _alg, r) = read_tlv(content).ok_or("short spki")?;
+    if atag != 0x30 {
+        return Err("spki first field is not an AlgorithmIdentifier".to_string());
+    }
+    let (btag, bit, r2) = read_tlv(r).ok_or("short spki")?;
+    if btag != 0x03 || !r2.is_empty() {
+        return Err("spki second field is not a BIT STRING".to_string());
+    }
+    if bit.first() != Some(&0) {
+        return Err("BIT STRING has unused bits".to_string());
+    }
+    let key = &bit[1..];
+    if key.len() != MLDSA65_PUBKEY_LEN {
+        return Err(format!(
+            "ML-DSA-65 public key is {} bytes, expected {MLDSA65_PUBKEY_LEN}",
+            key.len()
+        ));
+    }
+    Ok(key.to_vec())
+}
+
+fn build_anchors(anchors_txt: &str, cosigner_pub_der: &[u8]) -> Result<TrustAnchors, String> {
+    let (log_id, cosigner_id, quorum) = parse_anchors_txt(anchors_txt)?;
+    let public_key = extract_mldsa65_pub_from_spki(cosigner_pub_der)?;
+    TrustAnchors::new(
+        log_id,
+        vec![TrustedCosigner {
+            id: cosigner_id,
+            public_key,
+        }],
+        quorum,
+    )
+    .map_err(|e| format!("anchors: {e}"))
+}
+
+fn load_anchors_from_dir(dir: &Path) -> Result<TrustAnchors, String> {
+    let txt = std::fs::read_to_string(dir.join("anchors.txt"))
+        .map_err(|e| format!("{}: {e}", dir.join("anchors.txt").display()))?;
+    let der = std::fs::read(dir.join("cosigner-pub.der"))
+        .map_err(|e| format!("{}: {e}", dir.join("cosigner-pub.der").display()))?;
+    build_anchors(&txt, &der)
+}
+
+fn load_embedded_anchors() -> Result<TrustAnchors, String> {
+    build_anchors(EMBEDDED_ANCHORS_TXT, EMBEDDED_COSIGNER_PUB_DER)
+}
+
+fn is_allowed_bootstrap_path(path: &str) -> bool {
+    path == BOOTSTRAP_ANCHORS_PATH || path == BOOTSTRAP_COSIGNER_PUB_PATH
+}
+
+// ── HTTP over TLS ────────────────────────────────────────────────────────────
+
+fn tls_connect(
+    addr: &str,
+    server_name: ServerName<'static>,
+    timeout: Duration,
+    config: Arc<ClientConfig>,
+) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
+    let sock = addr
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolve '{addr}': {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address for '{addr}'"))?;
+    let tcp = TcpStream::connect_timeout(&sock, timeout)
+        .map_err(|e| format!("TCP connect {addr}: {e}"))?;
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
+    let conn = ClientConnection::new(config, server_name).map_err(|e| format!("TLS init: {e}"))?;
+    Ok(StreamOwned::new(conn, tcp))
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn decode_chunked_body(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let eol = find_subslice(input, b"\r\n").ok_or("chunked: no size line")?;
+        let line = std::str::from_utf8(&input[..eol]).map_err(|_| "chunked: bad size line")?;
+        let size_str = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16).map_err(|_| "chunked: bad size")?;
+        input = &input[eol + 2..];
+        if size == 0 {
+            break;
+        }
+        if input.len() < size + 2 {
+            return Err("chunked: truncated chunk".to_string());
+        }
+        out.extend_from_slice(&input[..size]);
+        if out.len() > max_bytes {
+            return Err("chunked: body too large".to_string());
+        }
+        input = &input[size + 2..];
+    }
+    Ok(out)
+}
+
+fn parse_http_response(raw: &[u8], max_bytes: usize) -> Result<(u16, Vec<u8>), String> {
+    let pos = find_subslice(raw, b"\r\n\r\n").ok_or("no header terminator")?;
+    let head = std::str::from_utf8(&raw[..pos]).map_err(|_| "non-UTF-8 headers")?;
+    let mut lines = head.lines();
+    let status_line = lines.next().ok_or("empty response")?;
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("no status code")?
+        .parse()
+        .map_err(|_| "bad status code")?;
+    let mut content_length = None;
+    let mut chunked = false;
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            let k = k.trim().to_ascii_lowercase();
+            if k == "content-length" {
+                content_length = v.trim().parse::<usize>().ok();
+            } else if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        }
+    }
+    let body_raw = &raw[pos + 4..];
+    let body = if chunked {
+        decode_chunked_body(body_raw, max_bytes)?
+    } else if let Some(cl) = content_length {
+        if body_raw.len() < cl {
+            return Err("short body".to_string());
+        }
+        body_raw[..cl].to_vec()
+    } else {
+        body_raw.to_vec()
+    };
+    if body.len() > max_bytes {
+        return Err("body too large".to_string());
+    }
+    Ok((code, body))
+}
+
+fn http_get(
+    tls: &mut StreamOwned<ClientConnection, TcpStream>,
+    host_header: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(u16, Vec<u8>), String> {
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: mtc-linux-client/{VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(req.as_bytes())
+        .and_then(|_| tls.flush())
+        .map_err(|e| format!("TLS write: {e}"))?;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match tls.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > max_bytes + 16384 {
+                    return Err("response too large".to_string());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("TLS read: {e}")),
+        }
+    }
+    parse_http_response(&raw, max_bytes)
+}
+
+// ── Certificate verifiers ────────────────────────────────────────────────────
+
+/// Accepts any certificate; used only to bootstrap-fetch the public anchor files.
+#[derive(Debug)]
+struct NoVerify {
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Report {
+    leaf: Option<Vec<u8>>,
+    mtc: Option<ParsedMtc>,
+    mtc_parse_err: Option<String>,
+    verified: Option<VerifiedMtc>,
+    verify_err: Option<String>,
+    name_ok: Option<bool>,
+    time_ok: Option<bool>,
+}
+
+/// Verifies a presented certificate as a standalone MTC via mtc-works, plus the
+/// relying-party duties the draft leaves to the caller: name binding (subject CN vs
+/// SNI) and the validity window. A non-MTC certificate is accepted only when
+/// `require_mtc` is false (the `mtc` mode's x509 fallback).
+#[derive(Debug)]
+struct MtcVerifier {
+    anchors: Option<TrustAnchors>,
+    expect_name: Option<String>,
+    check_time: bool,
+    require_mtc: bool,
+    algs: WebPkiSupportedAlgorithms,
+    report: Arc<Mutex<Report>>,
+}
+
+impl ServerCertVerifier for MtcVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let der = end_entity.as_ref();
+        let mut rep = self.report.lock().unwrap();
+        rep.leaf = Some(der.to_vec());
+        let parsed = match merkle_works::parse_mtc(der) {
+            Ok(p) => p,
+            Err(e) => {
+                rep.mtc_parse_err = Some(format!("{e}"));
+                if self.require_mtc {
+                    return Err(Error::General(format!(
+                        "not a Merkle Tree certificate: {e}"
+                    )));
+                }
+                return Ok(ServerCertVerified::assertion());
+            }
+        };
+        // Name binding: subject CN must match the SNI name.
+        if let Some(want) = &self.expect_name {
+            let cn = extract_cn(&parsed.subject_der);
+            let ok = cn
+                .as_deref()
+                .map(|c| c.eq_ignore_ascii_case(want))
+                .unwrap_or(false);
+            rep.name_ok = Some(ok);
+            if !ok {
+                return Err(Error::General(format!(
+                    "hostname mismatch: certificate CN is {:?}, expected '{want}'",
+                    cn
+                )));
+            }
+        }
+        // Validity window (relying-party duty, draft §7.2 last paragraph).
+        if self.check_time {
+            let now_secs = now.as_secs();
+            match parse_validity(&parsed.validity_der) {
+                Some((nb, na)) => {
+                    let ok = nb <= now_secs && now_secs <= na;
+                    rep.time_ok = Some(ok);
+                    if !ok {
+                        return Err(Error::General(format!(
+                            "certificate outside its validity window (unix {now_secs} not in [{nb}, {na}])"
+                        )));
+                    }
+                }
+                None => {
+                    rep.time_ok = Some(false);
+                    return Err(Error::General(
+                        "cannot parse the validity field".to_string(),
+                    ));
+                }
+            }
+        }
+        // Cosignatures against the configured trust anchors, if we have them.
+        if let Some(anchors) = &self.anchors {
+            match merkle_works::verify_standalone_mtc(der, anchors) {
+                Ok(v) => rep.verified = Some(v),
+                Err(e) => {
+                    rep.verify_err = Some(format!("{e}"));
+                    return Err(Error::General(format!("MTC verification failed: {e}")));
+                }
+            }
+        }
+        rep.mtc = Some(parsed);
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+// ── Modes ────────────────────────────────────────────────────────────────────
+
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+fn mtc_client_config(verifier: Arc<MtcVerifier>) -> Result<ClientConfig, String> {
+    Ok(ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS config: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth())
+}
+
+fn bootstrap_get(
+    addr: &str,
+    server_name: ServerName<'static>,
+    host_header: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    if !is_allowed_bootstrap_path(path) {
+        return Err(format!("path not in the bootstrap allowlist: {path}"));
+    }
+    let algs = provider().signature_verification_algorithms;
+    let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS config: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify { algs }))
+        .with_no_client_auth();
+    let mut tls = tls_connect(addr, server_name, timeout, Arc::new(config))?;
+    eprintln!("bootstrap: fetching {path} (TLS peer certificate NOT verified — public file)");
+    let (code, body) = http_get(&mut tls, host_header, path, MAX_BODY_BYTES)?;
+    if code != 200 {
+        return Err(format!("bootstrap GET {path}: HTTP {code}"));
+    }
+    Ok(body)
+}
+
+/// Resolve anchors for demo/mtc: --anchors-dir, else bootstrap from the origin, else
+/// the embedded test-pki copy. Returns (anchors, human-readable source).
+fn resolve_anchors(
+    args: &Args,
+    addr: &str,
+    server_name: ServerName<'static>,
+    host_header: &str,
+    timeout: Duration,
+    allow_bootstrap: bool,
+) -> Result<(Option<TrustAnchors>, String), String> {
+    if let Some(dir) = &args.anchors_dir {
+        let a = load_anchors_from_dir(dir)?;
+        return Ok((Some(a), format!("--anchors-dir {}", dir.display())));
+    }
+    if allow_bootstrap {
+        let txt = bootstrap_get(
+            addr,
+            server_name.clone(),
+            host_header,
+            BOOTSTRAP_ANCHORS_PATH,
+            timeout,
+        );
+        let der = bootstrap_get(
+            addr,
+            server_name.clone(),
+            host_header,
+            BOOTSTRAP_COSIGNER_PUB_PATH,
+            timeout,
+        );
+        if let (Ok(txt), Ok(der)) = (txt, der) {
+            let a = build_anchors(
+                std::str::from_utf8(&txt).map_err(|_| "anchors.txt not UTF-8")?,
+                &der,
+            )?;
+            return Ok((
+                Some(a),
+                format!("bootstrapped from https://{host_header}/test-pki/"),
+            ));
+        }
+    }
+    let a = load_embedded_anchors()?;
+    Ok((Some(a), "embedded test-pki/ copy".to_string()))
+}
+
+fn drive_handshake(tls: &mut StreamOwned<ClientConnection, TcpStream>) -> Result<(), String> {
+    while tls.conn.is_handshaking() {
+        tls.conn
+            .complete_io(&mut tls.sock)
+            .map_err(|e| format!("TLS handshake: {e}"))?;
+    }
+    Ok(())
+}
+
+fn print_tls_info(tls: &StreamOwned<ClientConnection, TcpStream>) {
+    println!(
+        "TLS                 : {:?} / {:?}",
+        tls.conn.protocol_version(),
+        tls.conn.negotiated_cipher_suite().map(|c| c.suite())
+    );
+}
+
+fn print_chain(tls: &StreamOwned<ClientConnection, TcpStream>) {
+    if let Some(certs) = tls.conn.peer_certificates() {
+        println!("Chain               : {} certificate(s)", certs.len());
+        for (i, c) in certs.iter().enumerate() {
+            let h = krypto::sha256(c.as_ref());
+            println!("  [{i}] {} bytes, sha256={}", c.len(), hex(&h));
+        }
+    }
+}
+
+fn print_report(rep: &Report) {
+    if let Some(p) = &rep.mtc {
+        println!("Certificate         : standalone MTC (id-alg-mtcProof)");
+        println!(
+            "  serial            : {} (log_number={}, index={})",
+            p.serial,
+            p.serial >> 48,
+            p.serial & MAX_SUBTREE_INDEX
+        );
+        println!("  subtree           : [{}, {})", p.proof.start, p.proof.end);
+        println!(
+            "  inclusion proof   : {} hash(es), {} bytes",
+            p.proof.inclusion_proof.len() / 32,
+            p.proof.inclusion_proof.len()
+        );
+        println!("  extensions        : {} bytes", p.proof.extensions.len());
+        for s in &p.proof.signatures {
+            println!(
+                "  cosigner {} : signature {} bytes",
+                s.cosigner_id.to_oid_dotted(),
+                s.signature.len()
+            );
+        }
+    } else if let Some(e) = &rep.mtc_parse_err {
+        println!("Certificate         : NOT an MTC (parse_mtc: {e})");
+    }
+    if let Some(ok) = rep.name_ok {
+        println!(
+            "Name binding (CN=SNI): {}",
+            if ok { "OK" } else { "FAILED" }
+        );
+    }
+    if let Some(ok) = rep.time_ok {
+        println!("Validity window     : {}", if ok { "OK" } else { "FAILED" });
+    }
+    if let Some(v) = &rep.verified {
+        println!(
+            "MTC VERIFICATION    : OK (log_number={}, index={}, quorum met)",
+            v.log_number, v.index
+        );
+    } else if let Some(e) = &rep.verify_err {
+        println!("MTC VERIFICATION    : FAILED ({e})");
+    } else if rep.mtc.is_some() {
+        println!(
+            "MTC VERIFICATION    : structure parsed; no trust anchors available, cosignatures NOT verified"
+        );
+    }
+}
+
+fn print_body_preview(code: u16, body: &[u8]) {
+    println!("HTTP                : {code} ({} bytes)", body.len());
+    let preview = &body[..body.len().min(300)];
+    println!(
+        "--- body (first {} bytes) ---\n{}",
+        preview.len(),
+        String::from_utf8_lossy(preview)
+    );
+}
+
+fn run_mtc_like(args: &Args, require_mtc: bool, allow_bootstrap: bool) -> Result<(), String> {
+    let default_port = if args.mode == Mode::Demo { 18443 } else { 443 };
+    let (host, port, default_path) = parse_target(args.target.as_deref().unwrap(), default_port)?;
+    let path = args.path.clone().unwrap_or(default_path);
+    let sni = args.sni.clone().unwrap_or_else(|| host.clone());
+    let server_name = server_name_of(&sni)?;
+    let addr = format!("{host}:{port}");
+    let host_header = if port == 443 {
+        sni.clone()
+    } else {
+        format!("{sni}:{port}")
+    };
+    let timeout = Duration::from_secs(args.timeout_secs);
+
+    println!("Connecting to {addr} (SNI={sni}, path={path}) ...");
+    let (anchors, anchors_desc) = resolve_anchors(
+        args,
+        &addr,
+        server_name.clone(),
+        &host_header,
+        timeout,
+        allow_bootstrap,
+    )?;
+    println!("Trust anchors       : {anchors_desc}");
+
+    let algs = provider().signature_verification_algorithms;
+    // One report shared between the verifier (written during the handshake) and the
+    // printer (read after it).
+    let report = Arc::new(Mutex::new(Report::default()));
+    let verifier = Arc::new(MtcVerifier {
+        anchors,
+        expect_name: if args.no_name_check {
+            None
+        } else {
+            Some(sni.clone())
+        },
+        check_time: !args.no_time_check,
+        require_mtc,
+        algs,
+        report: Arc::clone(&report),
+    });
+    let config = mtc_client_config(verifier)?;
+    let mut tls = tls_connect(&addr, server_name, timeout, Arc::new(config))?;
+    // Drive the handshake now, so a verification failure is reported with the
+    // verifier's report populated.
+    drive_handshake(&mut tls)?;
+    print_tls_info(&tls);
+    let is_mtc = {
+        let rep = report.lock().unwrap();
+        print_report(&rep);
+        rep.mtc.is_some()
+    };
+    if !is_mtc {
+        println!("-> not an MTC: falling back to the X.509 view");
+        print_chain(&tls);
+    }
+    let (code, body) = http_get(&mut tls, &host_header, &path, 1024 * 1024)?;
+    print_body_preview(code, &body);
+    Ok(())
+}
+
+fn run_x509(args: &Args) -> Result<(), String> {
+    let (host, port, default_path) = parse_target(args.target.as_deref().unwrap(), 443)?;
+    let path = args.path.clone().unwrap_or(default_path);
+    let sni = args.sni.clone().unwrap_or_else(|| host.clone());
+    let server_name = server_name_of(&sni)?;
+    let addr = format!("{host}:{port}");
+    let host_header = if port == 443 {
+        sni.clone()
+    } else {
+        format!("{sni}:{port}")
+    };
+    let timeout = Duration::from_secs(args.timeout_secs);
+
+    let mut roots = RootCertStore::empty();
+    let res = rustls_native_certs::load_native_certs();
+    for c in res.certs {
+        let _ = roots.add(c);
+    }
+    if roots.is_empty() {
+        return Err(format!(
+            "no system root certificates ({} load errors)",
+            res.errors.len()
+        ));
+    }
+    println!(
+        "Connecting to {addr} (SNI={sni}) with system roots ({} anchors) ...",
+        roots.len()
+    );
+    let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS config: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut tls = tls_connect(&addr, server_name, timeout, Arc::new(config))?;
+    drive_handshake(&mut tls)?;
+    print_tls_info(&tls);
+    print_chain(&tls);
+    println!("Certificate chain   : VERIFIED against the system root store");
+    let (code, body) = http_get(&mut tls, &host_header, &path, 1024 * 1024)?;
+    print_body_preview(code, &body);
+    Ok(())
+}
+
+fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            if e == "help" {
+                print_usage();
+                return;
+            }
+            eprintln!("Error: {e}\n");
+            print_usage();
+            std::process::exit(2);
+        }
+    };
+    let result = match args.mode {
+        Mode::Demo => run_mtc_like(&args, true, true),
+        Mode::Mtc => run_mtc_like(&args, false, true),
+        Mode::X509 => run_x509(&args),
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changelog_has_entry_for_current_version() {
+        let changelog =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/CHANGELOG.md"))
+                .expect("CHANGELOG.md must exist");
+        let heading = format!("## [{}]", env!("CARGO_PKG_VERSION"));
+        assert!(
+            changelog.contains(&heading),
+            "CHANGELOG.md has no «{heading}» entry"
+        );
+    }
+
+    #[test]
+    fn embedded_anchors_parse() {
+        let (log_id, cosigner_id, quorum) = parse_anchors_txt(EMBEDDED_ANCHORS_TXT).unwrap();
+        assert_eq!(log_id.to_oid_dotted(), "32473.100.0.1");
+        assert_eq!(cosigner_id.to_oid_dotted(), "32473.1");
+        assert_eq!(quorum, 1);
+    }
+
+    #[test]
+    fn embedded_cosigner_spki_yields_1952_byte_key() {
+        let key = extract_mldsa65_pub_from_spki(EMBEDDED_COSIGNER_PUB_DER).unwrap();
+        assert_eq!(key.len(), MLDSA65_PUBKEY_LEN);
+    }
+
+    #[test]
+    fn shipped_sample_mtc_verifies_with_embedded_anchors() {
+        let anchors = load_embedded_anchors().unwrap();
+        let v = merkle_works::verify_standalone_mtc(EMBEDDED_MTC_DER, &anchors).unwrap();
+        assert_eq!(v.log_number, 1);
+        // Wrong key must fail.
+        let (log_id, cosigner_id, quorum) = parse_anchors_txt(EMBEDDED_ANCHORS_TXT).unwrap();
+        let bad = TrustAnchors::new(
+            log_id,
+            vec![TrustedCosigner {
+                id: cosigner_id,
+                public_key: vec![0u8; MLDSA65_PUBKEY_LEN],
+            }],
+            quorum,
+        )
+        .unwrap();
+        assert!(merkle_works::verify_standalone_mtc(EMBEDDED_MTC_DER, &bad).is_err());
+    }
+
+    #[test]
+    fn bootstrap_allowlist_permits_only_the_two_files() {
+        assert!(is_allowed_bootstrap_path("/test-pki/anchors.txt"));
+        assert!(is_allowed_bootstrap_path("/test-pki/cosigner-pub.der"));
+        assert!(!is_allowed_bootstrap_path("/test-pki/mtc.der"));
+        assert!(!is_allowed_bootstrap_path("/"));
+        assert!(!is_allowed_bootstrap_path("/test-pki/../../demo-pki.bin"));
+    }
+
+    #[test]
+    fn chunked_body_decodes() {
+        let raw = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let (code, body) = parse_http_response(raw, 1024).unwrap();
+        assert_eq!(code, 200);
+        assert_eq!(body, b"hello world");
+    }
+
+    #[test]
+    fn http_response_with_content_length() {
+        let raw = b"HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\n\r\nnot found";
+        let (code, body) = parse_http_response(raw, 1024).unwrap();
+        assert_eq!(code, 404);
+        assert_eq!(body, b"not found");
+    }
+
+    #[test]
+    fn cn_extraction_finds_common_name() {
+        // Name ::= SEQUENCE { SET { SEQUENCE { OID 2.5.4.3, UTF8String "example.test" } } }
+        let cn = [
+            0x0c, 0x0c, b'e', b'x', b'a', b'm', b'p', b'l', b'e', b'.', b't', b'e', b's', b't',
+        ];
+        let oid = [0x06, 0x03, 0x55, 0x04, 0x03];
+        let mut atv = oid.to_vec();
+        atv.extend_from_slice(&cn);
+        let atv = {
+            let mut v = vec![0x30, atv.len() as u8];
+            v.extend_from_slice(&atv);
+            v
+        };
+        let set = {
+            let mut v = vec![0x31, atv.len() as u8];
+            v.extend_from_slice(&atv);
+            v
+        };
+        let name = {
+            let mut v = vec![0x30, set.len() as u8];
+            v.extend_from_slice(&set);
+            v
+        };
+        assert_eq!(extract_cn(&name).as_deref(), Some("example.test"));
+    }
+
+    #[test]
+    fn validity_parsing_utc_and_generalized() {
+        // Validity ::= SEQUENCE { UTCTime, UTCTime } — 2026-01-01 .. 2027-01-01
+        let t = |tag: u8, s: &[u8]| {
+            let mut v = vec![tag, s.len() as u8];
+            v.extend_from_slice(s);
+            v
+        };
+        let mut inner = t(0x17, b"260101000000Z");
+        inner.extend_from_slice(&t(0x17, b"270101000000Z"));
+        let mut val = vec![0x30, inner.len() as u8];
+        val.extend_from_slice(&inner);
+        let (nb, na) = parse_validity(&val).unwrap();
+        // 2026-01-01T00:00:00Z = 1767225600
+        assert_eq!(nb, 1767225600);
+        assert!(na > nb);
+        // GeneralizedTime
+        let mut inner = t(0x18, b"20300101000000Z");
+        inner.extend_from_slice(&t(0x18, b"20310101000000Z"));
+        let mut val = vec![0x30, inner.len() as u8];
+        val.extend_from_slice(&inner);
+        let (nb, _) = parse_validity(&val).unwrap();
+        assert_eq!(nb, 1893456000); // 2030-01-01
+    }
+}

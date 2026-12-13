@@ -184,6 +184,20 @@ const WORKFLOWS: &[(&str, &[&str], &[&str])] = &[
         ],
     ),
     (
+        "linux-client.yml",
+        &[
+            "linux-client/**",
+            "src/**",
+            "Cargo.toml",
+            ".github/workflows/linux-client.yml",
+            ".gitea/workflows/linux-client.yml",
+        ],
+        &[
+            "cd linux-client && cargo clippy --all-targets --locked",
+            "cd linux-client && cargo test --locked --all-targets",
+        ],
+    ),
+    (
         "test-httpserver.yml",
         &[
             "test-httpserver/**",

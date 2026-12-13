@@ -65,5 +65,5 @@ Open source: **MIT / Apache-2.0** — your choice. Free to use and build on.
 
 ## Status
 
-Experimental: 0.1.3-rc1 is the current release candidate. The API and the wire format follow
+Experimental: 0.1.4-rc1 is the current release candidate. The API and the wire format follow
 draft-ietf-plants-merkle-tree-certs-09, which is still moving; not ready for production.

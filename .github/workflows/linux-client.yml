@@ -1,0 +1,51 @@
+# GitHub Actions: the linux-client (mtc-linux-client).
+#
+# Runs when linux-client/** changes, or when the crate it links (src/**, Cargo.toml)
+# changes. Clippy runs without -D warnings; the tests are the gate.
+name: Linux client
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "linux-client/**"
+      - "src/**"
+      - "Cargo.toml"
+      - ".github/workflows/linux-client.yml"
+      - ".gitea/workflows/linux-client.yml"
+  pull_request:
+    paths:
+      - "linux-client/**"
+      - "src/**"
+      - "Cargo.toml"
+      - ".github/workflows/linux-client.yml"
+      - ".gitea/workflows/linux-client.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  linux-client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: rust:1-trixie
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Use the Rust the code asks for
+        run: |
+          cd linux-client
+          RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          [ -n "$RUST" ] || RUST=stable
+          rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST"
+
+      - name: Clippy (report only)
+        run: cd linux-client && cargo clippy --all-targets --locked
+
+      - name: Test
+        run: cd linux-client && cargo test --locked --all-targets
