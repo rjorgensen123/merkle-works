@@ -15,6 +15,9 @@ object MtcNative {
     }
 
     @JvmStatic
+    private external fun bootstrapAnchors(requestUtf8: ByteArray): ByteArray
+
+    @JvmStatic
     private external fun fetchMtc(requestUtf8: ByteArray): ByteArray
 
     @JvmStatic
@@ -27,33 +30,86 @@ object MtcNative {
         val raw = String(getEngineInfo(), Charsets.UTF_8)
         val obj = JSONObject(raw)
         return EngineInfo(
-            version = obj.optString("version", "0.1.0"),
+            version = obj.optString("version", BuildConfig.VERSION_NAME),
             draft = obj.optString("draft", "draft-ietf-plants-merkle-tree-certs-09"),
             oid = obj.optString("oid", "1.3.6.1.5.5.7.6.67"),
-            defaultLogId = obj.optString("defaultLogId", "32473.100.0.1"),
-            defaultCosignerId = obj.optString("defaultCosignerId", "32473.1"),
-            defaultQuorum = obj.optInt("defaultQuorum", 1),
+            bootstrapAnchorsPath = obj.optString("bootstrapAnchorsPath", "/test-pki/anchors.txt"),
+            bootstrapCosignerKeyPath = obj.optString(
+                "bootstrapCosignerKeyPath",
+                "/test-pki/cosigner-pub.der",
+            ),
+        )
+    }
+
+    /**
+     * Fetches ONLY `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` from the target
+     * server over HTTPS and validates them into a `BootstrappedAnchors` bundle.
+     */
+    fun bootstrap(
+        url: String,
+        sni: String = "",
+        timeoutSecs: Int = 10,
+    ): BootstrapResult {
+        val kv = buildString {
+            appendLine("url=${url.trim()}")
+            if (sni.isNotBlank()) appendLine("sni=${sni.trim()}")
+            appendLine("timeout_secs=$timeoutSecs")
+        }
+        val responseBytes = bootstrapAnchors(kv.toByteArray(Charsets.UTF_8))
+        val obj = JSONObject(String(responseBytes, Charsets.UTF_8))
+        val ok = obj.optBoolean("ok", false)
+        val elapsedMs = obj.optLong("elapsedMs", 0L)
+        if (!ok) {
+            return BootstrapResult(
+                ok = false,
+                elapsedMs = elapsedMs,
+                error = obj.optString("error", "Anchor bootstrap failed"),
+            )
+        }
+        return BootstrapResult(
+            ok = true,
+            anchors = BootstrappedAnchors(
+                origin = obj.optString("origin"),
+                logId = obj.optString("logId"),
+                cosignerId = obj.optString("cosignerId"),
+                quorum = obj.optInt("quorum", 1),
+                cosignerKeyHex = obj.optString("cosignerKeyHex"),
+                cosignerKeySha256 = obj.optString("cosignerKeySha256"),
+            ),
+            elapsedMs = elapsedMs,
         )
     }
 
     fun fetch(
         url: String,
         sni: String = "",
-        logId: String = "",
-        cosignerId: String = "",
-        cosignerKeyHex: String = "",
-        quorum: String = "",
+        cachedAnchors: BootstrappedAnchors? = null,
+        logIdOverride: String = "",
+        cosignerIdOverride: String = "",
+        quorumOverride: String = "",
         inspectOnly: Boolean = false,
+        forceBootstrap: Boolean = false,
         timeoutSecs: Int = 10,
     ): FetchResult {
+        val effectiveLogId = logIdOverride.trim().ifEmpty { cachedAnchors?.logId.orEmpty() }
+        val effectiveCosignerId =
+            cosignerIdOverride.trim().ifEmpty { cachedAnchors?.cosignerId.orEmpty() }
+        val effectiveQuorum =
+            quorumOverride.trim().ifEmpty { cachedAnchors?.quorum?.toString().orEmpty() }
+        val effectiveKeyHex = cachedAnchors?.cosignerKeyHex.orEmpty()
+
         val kv = buildString {
             appendLine("url=${url.trim()}")
             if (sni.isNotBlank()) appendLine("sni=${sni.trim()}")
-            if (logId.isNotBlank()) appendLine("log_id=${logId.trim()}")
-            if (cosignerId.isNotBlank()) appendLine("cosigner_id=${cosignerId.trim()}")
-            if (cosignerKeyHex.isNotBlank()) appendLine("cosigner_key_hex=${cosignerKeyHex.trim()}")
-            if (quorum.isNotBlank()) appendLine("quorum=${quorum.trim()}")
+            if (effectiveLogId.isNotBlank()) appendLine("log_id=$effectiveLogId")
+            if (effectiveCosignerId.isNotBlank()) appendLine("cosigner_id=$effectiveCosignerId")
+            if (effectiveKeyHex.isNotBlank()) appendLine("cosigner_key_hex=$effectiveKeyHex")
+            if (effectiveQuorum.isNotBlank()) appendLine("quorum=$effectiveQuorum")
+            if (cachedAnchors != null && !forceBootstrap) {
+                appendLine("anchors_source=${cachedAnchors.origin}/test-pki/ (cached)")
+            }
             appendLine("inspect_only=${if (inspectOnly) "true" else "false"}")
+            appendLine("force_bootstrap=${if (forceBootstrap) "true" else "false"}")
             appendLine("timeout_secs=$timeoutSecs")
         }
         val responseBytes = fetchMtc(kv.toByteArray(Charsets.UTF_8))
@@ -83,6 +139,18 @@ object MtcNative {
                     )
                 }
             }
+        }
+
+        val bootstrappedObj = obj.optJSONObject("bootstrappedAnchors")
+        val bootstrapped = bootstrappedObj?.let {
+            BootstrappedAnchors(
+                origin = it.optString("origin"),
+                logId = it.optString("logId"),
+                cosignerId = it.optString("cosignerId"),
+                quorum = it.optInt("quorum", 1),
+                cosignerKeyHex = it.optString("cosignerKeyHex"),
+                cosignerKeySha256 = it.optString("cosignerKeySha256"),
+            )
         }
 
         val mtcDetails = mtcObj?.let {
@@ -119,6 +187,7 @@ object MtcNative {
             inspectOnly = obj.optBoolean("inspectOnly", false),
             anchorsDesc = obj.optString("anchorsDesc").ifEmpty { null },
             verifiedCosigners = obj.optInt("verifiedCosigners", 0),
+            bootstrappedAnchors = bootstrapped,
             mtc = mtcDetails,
             x509 = null,
             statusLine = obj.optString("statusLine").ifEmpty { null },

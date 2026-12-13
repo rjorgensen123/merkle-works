@@ -8,10 +8,13 @@ It lets you toggle directly between **MTC (Merkle)** and **Standard X.509** veri
 for the same URL/file on an Android phone (`arm64-v8a`, Android 8.0+ / API 26+):
 
 - **MTC (Merkle):** Runs the pure-Rust MTC engine (`rustls` + `rustls-rustcrypto` + `sha2` +
-  `ml-dsa`) compiled to `libmtc_android.so` via JNI. Verifies TLS handshake signatures
-  (including ML-DSA-65 `0x0905`), `id-alg-mtcProof` structure, RFC 9162 Merkle inclusion
-  proof, and ML-DSA-65 cosignature quorum using the embedded `test-pki/` trust anchors
-  (with optional UI overrides and `--inspect` mode).
+  `ml-dsa`) compiled to `libmtc_android.so` via JNI. At first connection to a server, it
+  bootstraps public trust anchors over HTTPS from **only**
+  `https://<server>:<port>/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der`, caches
+  the parsed public anchors per server origin, and then strictly verifies the server's TLS
+  handshake signature (including ML-DSA-65 `0x0905`), `id-alg-mtcProof` structure, RFC 9162
+  Merkle inclusion proof, and ML-DSA-65 cosignature quorum (with optional UI overrides and
+  `--inspect` mode).
 - **Standard X.509:** Fetches the same URL using Android's native `HttpsURLConnection` and
   platform CA trust store, showing X.509 certificate details or the exact platform rejection
   when a server presents an MTC.

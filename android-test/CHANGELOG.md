@@ -8,6 +8,22 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-13
+
+### Changed
+
+- Live MTC verification now bootstraps public trust anchors over HTTPS from the target
+  server at first connection using **only** `/test-pki/anchors.txt` and
+  `/test-pki/cosigner-pub.der` (rejecting all other paths, non-200 responses, and invalid
+  SPKI payloads), builds `TrustAnchors` from those two files, caches them per server origin
+  in app-private storage, and verifies the server's MTC strictly against them.
+- Added a Trust Anchors status card in the MTC tab showing the bootstrapped origin,
+  `log_id`, `cosigner_id`, `quorum`, and cosigner key SHA-256 fingerprint, with buttons to
+  re-fetch or clear cached anchors.
+- Persisted the last entered URL across app restarts.
+- Bumped Android `versionCode` to `2`, `versionName` to `0.2.0`, and `mtc-android-core` to
+  `0.2.0`.
+
 ## [0.1.0] — 2026-12-13
 
 ### Added

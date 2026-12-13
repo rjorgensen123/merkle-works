@@ -3,9 +3,10 @@
 // Co-Authored-By: Antigravity (agy) <antigravity@google.com>
 //! Pure-Rust JNI core for the Android MTC test app (`android-test/`).
 //!
-//! Uses `rustls`, `rustls-rustcrypto`, `sha2`, and `ml-dsa` to perform TLS 1.3/1.2
-//! connections and full `draft-ietf-plants-merkle-tree-certs-09` standalone MTC
-//! verification natively on Android (`arm64-v8a`).
+//! Bootstraps public trust anchors over HTTPS from ONLY
+//! `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der`, then performs
+//! TLS 1.3/1.2 connections and full `draft-ietf-plants-merkle-tree-certs-09`
+//! standalone MTC verification natively on Android (`arm64-v8a`).
 
 pub mod mtc;
 
@@ -39,7 +40,14 @@ const SIG_SCHEME_MLDSA65: SignatureScheme = SignatureScheme::Unknown(0x0905);
 /// Version of the Android Rust core crate.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Embedded copy of the public `test-pki/` files (no private keys).
+/// The ONLY two HTTPS paths permitted during trust-anchor bootstrap.
+pub const BOOTSTRAP_ANCHORS_PATH: &str = "/test-pki/anchors.txt";
+pub const BOOTSTRAP_COSIGNER_KEY_PATH: &str = "/test-pki/cosigner-pub.der";
+
+/// Maximum size accepted for each bootstrap file (public test-pki files are a few KB).
+const MAX_BOOTSTRAP_FILE_BYTES: usize = 64 * 1024;
+
+/// Embedded copy of the public `test-pki/` files used solely for the offline self-test.
 const EMBEDDED_ANCHORS_TXT: &str = include_str!("../../test-pki/anchors.txt");
 const EMBEDDED_COSIGNER_PUB_DER: &[u8] = include_bytes!("../../test-pki/cosigner-pub.der");
 const EMBEDDED_SAMPLE_MTC_DER: &[u8] = include_bytes!("../../test-pki/mtc.der");
@@ -96,6 +104,25 @@ unsafe fn write_jbyte_array(env: JniEnv, data: &[u8]) -> JByteArray {
     arr
 }
 
+/// # Safety
+/// Called by the Android JVM via JNI with valid `JNIEnv` and `jbyteArray` handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_io_github_rjorgensen123_merkleworks_mtc_MtcNative_bootstrapAnchors(
+    env: JniEnv,
+    _class: JObject,
+    request_utf8: JByteArray,
+) -> JByteArray {
+    let req_bytes = unsafe { read_jbyte_array(env, request_utf8) };
+    let req_str = String::from_utf8_lossy(&req_bytes);
+    let response_json = match std::panic::catch_unwind(|| handle_bootstrap_request(&req_str)) {
+        Ok(json) => json,
+        Err(_) => bootstrap_error_json("Internal panic inside native anchor bootstrapper", 0),
+    };
+    unsafe { write_jbyte_array(env, response_json.as_bytes()) }
+}
+
+/// # Safety
+/// Called by the Android JVM via JNI with valid `JNIEnv` and `jbyteArray` handles.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_io_github_rjorgensen123_merkleworks_mtc_MtcNative_fetchMtc(
     env: JniEnv,
@@ -111,6 +138,8 @@ pub unsafe extern "system" fn Java_io_github_rjorgensen123_merkleworks_mtc_MtcNa
     unsafe { write_jbyte_array(env, response_json.as_bytes()) }
 }
 
+/// # Safety
+/// Called by the Android JVM via JNI with valid `JNIEnv` handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_io_github_rjorgensen123_merkleworks_mtc_MtcNative_verifyBundledSample(
     env: JniEnv,
@@ -123,6 +152,8 @@ pub unsafe extern "system" fn Java_io_github_rjorgensen123_merkleworks_mtc_MtcNa
     unsafe { write_jbyte_array(env, response_json.as_bytes()) }
 }
 
+/// # Safety
+/// Called by the Android JVM via JNI with valid `JNIEnv` handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_io_github_rjorgensen123_merkleworks_mtc_MtcNative_getEngineInfo(
     env: JniEnv,
@@ -133,7 +164,7 @@ pub unsafe extern "system" fn Java_io_github_rjorgensen123_merkleworks_mtc_MtcNa
 }
 
 // ---------------------------------------------------------------------------
-// Request parsing & MTC verification engine
+// Request parsing & strict HTTPS trust-anchor bootstrap
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -144,7 +175,9 @@ struct FetchRequest {
     cosigner_id: Option<String>,
     cosigner_key_hex: Option<String>,
     quorum: Option<usize>,
+    anchors_source: Option<String>,
     inspect_only: bool,
+    force_bootstrap: bool,
     timeout_secs: u64,
 }
 
@@ -173,8 +206,12 @@ fn parse_request_kv(raw: &str) -> FetchRequest {
                     req.quorum = Some(q);
                 }
             }
+            "anchors_source" => req.anchors_source = Some(val.to_string()),
             "inspect_only" => {
                 req.inspect_only = matches!(val, "1" | "true" | "yes");
+            }
+            "force_bootstrap" => {
+                req.force_bootstrap = matches!(val, "1" | "true" | "yes");
             }
             "timeout_secs" => {
                 if let Ok(t) = val.parse::<u64>() {
@@ -186,6 +223,303 @@ fn parse_request_kv(raw: &str) -> FetchRequest {
     }
     req
 }
+
+/// Only `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` are allowed during bootstrap.
+pub fn is_allowed_bootstrap_path(path: &str) -> bool {
+    path == BOOTSTRAP_ANCHORS_PATH || path == BOOTSTRAP_COSIGNER_KEY_PATH
+}
+
+struct BootstrappedAnchors {
+    origin: String,
+    anchors: TrustAnchors,
+    cosigner_key_hex: String,
+    cosigner_key_sha256: String,
+}
+
+/// Verifier used exclusively when bootstrapping `/test-pki/anchors.txt` and
+/// `/test-pki/cosigner-pub.der` from the test server on first start.
+/// Still cryptographically verifies the TLS 1.3/1.2 `CertificateVerify` handshake signature.
+struct BootstrapServerCertVerifier {
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl std::fmt::Debug for BootstrapServerCertVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapServerCertVerifier").finish()
+    }
+}
+
+impl ServerCertVerifier for BootstrapServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls_handshake_sig_raw(&self.algs, message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        verify_tls_handshake_sig_raw(&self.algs, message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        supported_schemes_with_mldsa65(&self.algs)
+    }
+}
+
+fn supported_schemes_with_mldsa65(algs: &WebPkiSupportedAlgorithms) -> Vec<SignatureScheme> {
+    let mut schemes = algs.supported_schemes();
+    if !schemes.contains(&SIG_SCHEME_MLDSA65) {
+        schemes.push(SIG_SCHEME_MLDSA65);
+    }
+    schemes
+}
+
+fn verify_tls_handshake_sig_raw(
+    algs: &WebPkiSupportedAlgorithms,
+    message: &[u8],
+    cert: &CertificateDer<'_>,
+    dss: &DigitallySignedStruct,
+) -> Result<HandshakeSignatureValid, TlsError> {
+    let spki_der = extract_spki_from_x509(cert.as_ref())
+        .map_err(|e| TlsError::General(format!("Failed to extract SPKI: {e}")))?;
+    let (_oid, pk_bytes) =
+        parse_spki(&spki_der).map_err(|e| TlsError::General(format!("Invalid SPKI: {e}")))?;
+
+    let verified = if dss.scheme == SIG_SCHEME_MLDSA65 {
+        verify_mldsa65_raw(&pk_bytes, message, dss.signature()).is_ok()
+    } else {
+        let mut ok = false;
+        for (scheme, alg_list) in algs.mapping {
+            if *scheme == dss.scheme {
+                for alg in *alg_list {
+                    if alg.verify_signature(&pk_bytes, message, dss.signature()).is_ok() {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+        }
+        ok
+    };
+
+    if verified {
+        Ok(HandshakeSignatureValid::assertion())
+    } else {
+        Err(TlsError::General(format!(
+            "TLS handshake signature verification failed for scheme {:?}",
+            dss.scheme
+        )))
+    }
+}
+
+fn fetch_bootstrap_file(
+    host: &str,
+    port: u16,
+    sni_str: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    if !is_allowed_bootstrap_path(path) {
+        return Err(format!(
+            "Refused disallowed bootstrap path '{path}'; only {BOOTSTRAP_ANCHORS_PATH} and {BOOTSTRAP_COSIGNER_KEY_PATH} are permitted"
+        ));
+    }
+
+    let server_name = make_server_name(sni_str)?;
+    let provider = rustls_rustcrypto::provider();
+    let verifier = Arc::new(BootstrapServerCertVerifier {
+        algs: provider.signature_verification_algorithms,
+    });
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS config error: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+
+    let tcp = connect_tcp(host, port, timeout)?;
+    let conn = ClientConnection::new(Arc::new(config), server_name)
+        .map_err(|e| format!("TLS client init failed: {e}"))?;
+    let mut tls = StreamOwned::new(conn, tcp);
+
+    let host_header = format_host_header(sni_str, port);
+    let http_req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: mtc-android-test/{VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(http_req.as_bytes())
+        .and_then(|_| tls.flush())
+        .map_err(|e| format!("HTTPS bootstrap request for {path} failed: {e}"))?;
+
+    let mut raw_resp = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match tls.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw_resp.len() + n > MAX_BOOTSTRAP_FILE_BYTES + 16 * 1024 {
+                    return Err(format!(
+                        "Bootstrap response for {path} exceeded maximum allowed size"
+                    ));
+                }
+                raw_resp.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !raw_resp.is_empty() => {
+                break;
+            }
+            Err(e) => {
+                if raw_resp.is_empty() {
+                    return Err(format!("HTTPS bootstrap read for {path} failed: {e}"));
+                }
+                break;
+            }
+        }
+    }
+
+    let (status_line, http_status, _headers, body) = split_http_response(&raw_resp);
+    if http_status != 200 {
+        return Err(format!(
+            "Bootstrap fetch {path} returned unexpected HTTP status: {status_line}"
+        ));
+    }
+    if body.is_empty() || body.len() > MAX_BOOTSTRAP_FILE_BYTES {
+        return Err(format!(
+            "Bootstrap file {path} has invalid size ({} bytes)",
+            body.len()
+        ));
+    }
+    Ok(body)
+}
+
+/// Build `TrustAnchors` strictly from the contents of `anchors.txt` and `cosigner-pub.der` (SPKI).
+pub fn build_anchors_from_bootstrap(
+    anchors_txt_bytes: &[u8],
+    cosigner_spki_der: &[u8],
+) -> Result<(TrustAnchors, Vec<u8>), String> {
+    let anchors_txt = std::str::from_utf8(anchors_txt_bytes)
+        .map_err(|_| "anchors.txt is not valid UTF-8".to_string())?;
+
+    let mut log_id = None;
+    let mut cosigner_id = None;
+    let mut quorum = 1usize;
+
+    for line in anchors_txt.lines() {
+        let no_comment = line.split('#').next().unwrap_or("").trim();
+        let Some((k, v)) = no_comment.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "log_id" => log_id = Some(parse_trust_anchor_id(v.trim())?),
+            "cosigner_id" => cosigner_id = Some(parse_trust_anchor_id(v.trim())?),
+            "quorum" => {
+                quorum = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid quorum '{}' in anchors.txt", v.trim()))?;
+            }
+            _ => {}
+        }
+    }
+
+    let (_alg_oid, public_key) = parse_spki(cosigner_spki_der)
+        .map_err(|e| format!("cosigner-pub.der is not a valid DER SPKI: {e}"))?;
+    if public_key.len() != 1952 {
+        return Err(format!(
+            "cosigner-pub.der SPKI key length is {} bytes (expected 1952-byte ML-DSA-65 public key)",
+            public_key.len()
+        ));
+    }
+
+    let anchors = TrustAnchors::new(
+        log_id.ok_or("Missing log_id in /test-pki/anchors.txt")?,
+        vec![TrustedCosigner {
+            id: cosigner_id.ok_or("Missing cosigner_id in /test-pki/anchors.txt")?,
+            public_key: public_key.clone(),
+        }],
+        quorum,
+    )
+    .map_err(|e| format!("Invalid trust anchors built from /test-pki/: {e}"))?;
+
+    Ok((anchors, public_key))
+}
+
+fn bootstrap_anchors_from_server(
+    host: &str,
+    port: u16,
+    sni_str: &str,
+    timeout: Duration,
+) -> Result<BootstrappedAnchors, String> {
+    let anchors_txt =
+        fetch_bootstrap_file(host, port, sni_str, BOOTSTRAP_ANCHORS_PATH, timeout)?;
+    let cosigner_spki =
+        fetch_bootstrap_file(host, port, sni_str, BOOTSTRAP_COSIGNER_KEY_PATH, timeout)?;
+    let (anchors, raw_pk) = build_anchors_from_bootstrap(&anchors_txt, &cosigner_spki)?;
+    let cosigner_key_sha256 = hex(&mtc::sha256(&raw_pk));
+    let cosigner_key_hex = hex(&raw_pk);
+    let origin = format_origin(host, port);
+    Ok(BootstrappedAnchors {
+        origin,
+        anchors,
+        cosigner_key_hex,
+        cosigner_key_sha256,
+    })
+}
+
+pub fn handle_bootstrap_request(raw_kv: &str) -> String {
+    let started = Instant::now();
+    let req = parse_request_kv(raw_kv);
+    let (host, port, _path) = match parse_target(&req.url) {
+        Ok(v) => v,
+        Err(e) => return bootstrap_error_json(&e, started.elapsed().as_millis()),
+    };
+    let sni_str = req.sni.clone().unwrap_or_else(|| host.clone());
+    let timeout = Duration::from_secs(req.timeout_secs);
+
+    match bootstrap_anchors_from_server(&host, port, &sni_str, timeout) {
+        Ok(b) => {
+            let mut out = String::new();
+            out.push('{');
+            push_kv_bool(&mut out, "ok", true, false);
+            push_kv_str(&mut out, "origin", &b.origin, true);
+            push_kv_str(&mut out, "logId", &b.anchors.log_id.to_oid_dotted(), true);
+            let cid = b
+                .anchors
+                .cosigners
+                .first()
+                .map(|c| c.id.to_oid_dotted())
+                .unwrap_or_default();
+            push_kv_str(&mut out, "cosignerId", &cid, true);
+            push_kv_num(&mut out, "quorum", b.anchors.quorum, true);
+            push_kv_str(&mut out, "cosignerKeyHex", &b.cosigner_key_hex, true);
+            push_kv_str(&mut out, "cosignerKeySha256", &b.cosigner_key_sha256, true);
+            push_kv_num(&mut out, "elapsedMs", started.elapsed().as_millis(), true);
+            out.push('}');
+            out
+        }
+        Err(e) => bootstrap_error_json(&e, started.elapsed().as_millis()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict MTC verification engine
+// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct CertReport {
@@ -283,11 +617,7 @@ impl ServerCertVerifier for MtcServerCertVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        let mut schemes = self.algs.supported_schemes();
-        if !schemes.contains(&SIG_SCHEME_MLDSA65) {
-            schemes.push(SIG_SCHEME_MLDSA65);
-        }
-        schemes
+        supported_schemes_with_mldsa65(&self.algs)
     }
 }
 
@@ -302,37 +632,11 @@ impl MtcServerCertVerifier {
             let mut rep = self.report.lock().unwrap();
             rep.tls_sig_scheme = Some(dss.scheme);
         }
-        let spki_der = extract_spki_from_x509(cert.as_ref())
-            .map_err(|e| TlsError::General(format!("Failed to extract SPKI: {e}")))?;
-        let (_oid, pk_bytes) =
-            parse_spki(&spki_der).map_err(|e| TlsError::General(format!("Invalid SPKI: {e}")))?;
-
-        let verified = if dss.scheme == SIG_SCHEME_MLDSA65 {
-            verify_mldsa65_raw(&pk_bytes, message, dss.signature()).is_ok()
-        } else {
-            let mut ok = false;
-            for (scheme, alg_list) in self.algs.mapping {
-                if *scheme == dss.scheme {
-                    for alg in *alg_list {
-                        if alg.verify_signature(&pk_bytes, message, dss.signature()).is_ok() {
-                            ok = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            ok
-        };
-
-        if verified {
+        let res = verify_tls_handshake_sig_raw(&self.algs, message, cert, dss);
+        if res.is_ok() {
             self.report.lock().unwrap().tls_sig_verified = true;
-            return Ok(HandshakeSignatureValid::assertion());
         }
-
-        Err(TlsError::General(format!(
-            "TLS handshake signature verification failed for scheme {:?}",
-            dss.scheme
-        )))
+        res
     }
 }
 
@@ -397,13 +701,58 @@ fn parse_target(raw: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, path))
 }
 
+fn format_origin(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("https://[{host}]:{port}")
+    } else if port == 443 {
+        format!("https://{host}")
+    } else {
+        format!("https://{host}:{port}")
+    }
+}
+
+fn format_host_header(sni_str: &str, port: u16) -> String {
+    if port == 443 {
+        sni_str.to_string()
+    } else {
+        format!("{sni_str}:{port}")
+    }
+}
+
+fn make_server_name(sni_str: &str) -> Result<ServerName<'static>, String> {
+    if let Ok(ip) = sni_str.parse::<IpAddr>() {
+        Ok(ServerName::IpAddress(ip.into()))
+    } else {
+        ServerName::try_from(sni_str.to_string())
+            .map_err(|_| format!("Invalid SNI / server name '{sni_str}'"))
+    }
+}
+
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+    let addr_str = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let sock_addr = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for '{addr_str}': {e}"))?
+        .next()
+        .ok_or_else(|| format!("DNS lookup returned no addresses for '{addr_str}'"))?;
+    let tcp = TcpStream::connect_timeout(&sock_addr, timeout)
+        .map_err(|e| format!("TCP connect to {addr_str} failed: {e}"))?;
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
+    Ok(tcp)
+}
+
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let clean: String = s
         .chars()
         .filter(|c| !c.is_whitespace() && *c != ':')
         .collect();
     let clean = clean.strip_prefix("0x").unwrap_or(&clean);
-    if clean.is_empty() || clean.len() % 2 != 0 {
+    if clean.is_empty() || !clean.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
@@ -440,115 +789,96 @@ fn extract_mldsa65_pub(raw: &[u8]) -> Result<Vec<u8>, String> {
     if raw.len() == 1952 {
         return Ok(raw.to_vec());
     }
-    if let Ok((_oid, pk)) = parse_spki(raw) {
+    if let Ok((_oid, pk)) = parse_spki(raw)
+        && pk.len() == 1952
+    {
         return Ok(pk);
     }
     Err(format!(
-        "Unexpected cosigner key length ({} bytes; expected 1952-byte raw ML-DSA-65 key or DER SPKI)",
+        "Unexpected cosigner key format ({} bytes; expected 1952-byte raw ML-DSA-65 key or DER SPKI)",
         raw.len()
     ))
 }
 
-fn load_embedded_anchors() -> Result<TrustAnchors, String> {
-    let mut log_id = None;
-    let mut cosigner_id = None;
-    let mut quorum = 1usize;
-
-    for line in EMBEDDED_ANCHORS_TXT.lines() {
-        let no_comment = line.split('#').next().unwrap_or("").trim();
-        let Some((k, v)) = no_comment.split_once('=') else {
-            continue;
-        };
-        match k.trim() {
-            "log_id" => log_id = Some(parse_trust_anchor_id(v.trim())?),
-            "cosigner_id" => cosigner_id = Some(parse_trust_anchor_id(v.trim())?),
-            "quorum" => {
-                quorum = v
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| "Invalid quorum in embedded anchors.txt".to_string())?;
-            }
-            _ => {}
-        }
-    }
-
-    let public_key = extract_mldsa65_pub(EMBEDDED_COSIGNER_PUB_DER)?;
-    TrustAnchors::new(
-        log_id.ok_or("Missing log_id in embedded anchors.txt")?,
-        vec![TrustedCosigner {
-            id: cosigner_id.ok_or("Missing cosigner_id in embedded anchors.txt")?,
-            public_key,
-        }],
-        quorum,
-    )
-    .map_err(|e| format!("Invalid embedded anchors: {e}"))
-}
-
-fn resolve_anchors(req: &FetchRequest) -> Result<(Option<TrustAnchors>, String), String> {
-    let has_override = req.log_id.is_some()
-        || req.cosigner_id.is_some()
-        || req.cosigner_key_hex.is_some()
-        || req.quorum.is_some();
-
-    if req.inspect_only && !has_override {
-        return Ok((None, "skipped (inspect mode)".to_string()));
-    }
-
-    let base = load_embedded_anchors()?;
-    let mut log_id = base.log_id;
-    let mut cosigners = base.cosigners;
-    let mut quorum = base.quorum;
-    let mut source = "embedded test-pki".to_string();
-
-    if let Some(lid) = &req.log_id {
-        log_id = parse_trust_anchor_id(lid)?;
-        source = "custom override".to_string();
-    }
-    if let Some(cid_str) = &req.cosigner_id {
-        let cid = parse_trust_anchor_id(cid_str)?;
-        let pk = if let Some(key_hex) = &req.cosigner_key_hex {
-            let bytes = decode_hex(key_hex)
-                .ok_or_else(|| "Invalid hex string for cosigner public key".to_string())?;
-            extract_mldsa65_pub(&bytes)?
-        } else {
-            cosigners
-                .first()
-                .map(|c| c.public_key.clone())
-                .ok_or("No default cosigner key available")?
-        };
-        cosigners = vec![TrustedCosigner {
-            id: cid,
-            public_key: pk,
-        }];
-        source = "custom override".to_string();
-    } else if let Some(key_hex) = &req.cosigner_key_hex {
-        let bytes = decode_hex(key_hex)
-            .ok_or_else(|| "Invalid hex string for cosigner public key".to_string())?;
-        let pk = extract_mldsa65_pub(&bytes)?;
-        if let Some(first) = cosigners.first_mut() {
-            first.public_key = pk;
-        }
-        source = "custom override".to_string();
-    }
-    if let Some(q) = req.quorum {
-        quorum = q;
-        source = "custom override".to_string();
-    }
-
-    let anchors = TrustAnchors::new(log_id, cosigners, quorum)
-        .map_err(|e| format!("Invalid trust anchors: {e}"))?;
+fn describe_anchors(anchors: &TrustAnchors, source: &str) -> String {
     let cosigner_ids: Vec<String> = anchors
         .cosigners
         .iter()
         .map(|c| c.id.to_oid_dotted())
         .collect();
-    let desc = format!(
+    format!(
         "{source} (log={}, cosigners=[{}], quorum={})",
         anchors.log_id.to_oid_dotted(),
         cosigner_ids.join(", "),
         anchors.quorum
-    );
-    Ok((Some(anchors), desc))
+    )
+}
+
+fn resolve_anchors_for_network(
+    req: &FetchRequest,
+    host: &str,
+    port: u16,
+    sni_str: &str,
+    timeout: Duration,
+) -> Result<(Option<TrustAnchors>, String, Option<BootstrappedAnchors>), String> {
+    let has_full_provided =
+        req.log_id.is_some() && req.cosigner_id.is_some() && req.cosigner_key_hex.is_some();
+
+    if req.inspect_only && !has_full_provided {
+        return Ok((None, "skipped (inspect mode)".to_string(), None));
+    }
+
+    if has_full_provided && !req.force_bootstrap {
+        let log_id = parse_trust_anchor_id(req.log_id.as_deref().unwrap())?;
+        let cosigner_id = parse_trust_anchor_id(req.cosigner_id.as_deref().unwrap())?;
+        let key_bytes = decode_hex(req.cosigner_key_hex.as_deref().unwrap())
+            .ok_or_else(|| "Invalid hex string for cosigner public key".to_string())?;
+        let public_key = extract_mldsa65_pub(&key_bytes)?;
+        let quorum = req.quorum.unwrap_or(1);
+        let anchors = TrustAnchors::new(
+            log_id,
+            vec![TrustedCosigner {
+                id: cosigner_id,
+                public_key,
+            }],
+            quorum,
+        )
+        .map_err(|e| format!("Invalid trust anchors: {e}"))?;
+        let src = req
+            .anchors_source
+            .as_deref()
+            .unwrap_or("cached HTTPS bootstrap");
+        let desc = describe_anchors(&anchors, src);
+        return Ok((Some(anchors), desc, None));
+    }
+
+    // Bootstrap strictly from https://<server>:<port>/test-pki/anchors.txt and /test-pki/cosigner-pub.der
+    let bootstrapped = bootstrap_anchors_from_server(host, port, sni_str, timeout)?;
+    let mut log_id = bootstrapped.anchors.log_id.clone();
+    let mut cosigners = bootstrapped.anchors.cosigners.clone();
+    let mut quorum = bootstrapped.anchors.quorum;
+    let mut src = format!("{}/test-pki/ (HTTPS bootstrap)", bootstrapped.origin);
+
+    if let Some(lid) = &req.log_id {
+        log_id = parse_trust_anchor_id(lid)?;
+        src.push_str(" + custom log_id");
+    }
+    if let Some(cid) = &req.cosigner_id {
+        let parsed_cid = parse_trust_anchor_id(cid)?;
+        if let Some(first) = cosigners.first_mut() {
+            first.id = parsed_cid;
+        }
+        src.push_str(" + custom cosigner_id");
+    }
+    if let Some(q) = req.quorum {
+        quorum = q;
+        src.push_str(" + custom quorum");
+    }
+
+    let anchors = TrustAnchors::new(log_id, cosigners, quorum)
+        .map_err(|e| format!("Invalid trust anchors: {e}"))?;
+    let desc = describe_anchors(&anchors, &src);
+    Ok((Some(anchors), desc, Some(bootstrapped)))
 }
 
 fn split_http_response(raw: &[u8]) -> (String, i32, String, Vec<u8>) {
@@ -623,23 +953,18 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
         Ok(v) => v,
         Err(e) => return error_json(&e, started.elapsed().as_millis()),
     };
-    let (anchors, anchors_desc) = match resolve_anchors(&req) {
-        Ok(v) => v,
-        Err(e) => return error_json(&e, started.elapsed().as_millis()),
-    };
     let sni_str = req.sni.clone().unwrap_or_else(|| host.clone());
-    let server_name = if let Ok(ip) = sni_str.parse::<IpAddr>() {
-        ServerName::IpAddress(ip.into())
-    } else {
-        match ServerName::try_from(sni_str.clone()) {
-            Ok(sn) => sn,
-            Err(_) => {
-                return error_json(
-                    &format!("Invalid SNI / server name '{sni_str}'"),
-                    started.elapsed().as_millis(),
-                );
-            }
-        }
+    let timeout = Duration::from_secs(req.timeout_secs);
+
+    let (anchors, anchors_desc, bootstrapped) =
+        match resolve_anchors_for_network(&req, &host, port, &sni_str, timeout) {
+            Ok(v) => v,
+            Err(e) => return error_json(&e, started.elapsed().as_millis()),
+        };
+
+    let server_name = match make_server_name(&sni_str) {
+        Ok(sn) => sn,
+        Err(e) => return error_json(&e, started.elapsed().as_millis()),
     };
 
     let inspect_only = anchors.is_none();
@@ -662,37 +987,10 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
         Err(e) => return error_json(&format!("TLS config error: {e}"), started.elapsed().as_millis()),
     };
 
-    let addr_str = format!("{host}:{port}");
-    let timeout = Duration::from_secs(req.timeout_secs);
-    let sock_addr = match addr_str.to_socket_addrs() {
-        Ok(mut iter) => match iter.next() {
-            Some(a) => a,
-            None => {
-                return error_json(
-                    &format!("DNS lookup returned no addresses for '{addr_str}'"),
-                    started.elapsed().as_millis(),
-                );
-            }
-        },
-        Err(e) => {
-            return error_json(
-                &format!("DNS resolution failed for '{addr_str}': {e}"),
-                started.elapsed().as_millis(),
-            );
-        }
-    };
-
-    let tcp = match TcpStream::connect_timeout(&sock_addr, timeout) {
+    let tcp = match connect_tcp(&host, port, timeout) {
         Ok(s) => s,
-        Err(e) => {
-            return error_json(
-                &format!("TCP connect to {addr_str} failed: {e}"),
-                started.elapsed().as_millis(),
-            );
-        }
+        Err(e) => return error_json(&e, started.elapsed().as_millis()),
     };
-    tcp.set_read_timeout(Some(timeout)).ok();
-    tcp.set_write_timeout(Some(timeout)).ok();
 
     let conn = match ClientConnection::new(Arc::new(config), server_name) {
         Ok(c) => c,
@@ -705,11 +1003,7 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
     };
     let mut tls = StreamOwned::new(conn, tcp);
 
-    let host_header = if port == 443 {
-        sni_str.clone()
-    } else {
-        format!("{sni_str}:{port}")
-    };
+    let host_header = format_host_header(&sni_str, port);
     let http_req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: mtc-android-test/{VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
@@ -725,6 +1019,7 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
             None,
             None,
             Some(&format!("TLS handshake / request failed: {e}")),
+            bootstrapped.as_ref(),
             started.elapsed().as_millis(),
         );
     }
@@ -751,6 +1046,7 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
                     cipher.as_deref(),
                     None,
                     Some(&format!("TLS read failed: {e}")),
+                    bootstrapped.as_ref(),
                     started.elapsed().as_millis(),
                 );
             }
@@ -769,27 +1065,20 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
         cipher.as_deref(),
         Some(http_parsed),
         None,
+        bootstrapped.as_ref(),
         started.elapsed().as_millis(),
     )
 }
 
 pub fn verify_bundled_sample_json() -> String {
     let started = Instant::now();
-    let anchors = match load_embedded_anchors() {
-        Ok(a) => a,
-        Err(e) => return error_json(&e, started.elapsed().as_millis()),
-    };
-    let cosigner_ids: Vec<String> = anchors
-        .cosigners
-        .iter()
-        .map(|c| c.id.to_oid_dotted())
-        .collect();
-    let anchors_desc = format!(
-        "embedded test-pki (log={}, cosigners=[{}], quorum={})",
-        anchors.log_id.to_oid_dotted(),
-        cosigner_ids.join(", "),
-        anchors.quorum
-    );
+    let (anchors, _pk) =
+        match build_anchors_from_bootstrap(EMBEDDED_ANCHORS_TXT.as_bytes(), EMBEDDED_COSIGNER_PUB_DER)
+        {
+            Ok(v) => v,
+            Err(e) => return error_json(&e, started.elapsed().as_millis()),
+        };
+    let anchors_desc = describe_anchors(&anchors, "offline sample test-pki");
 
     let mut rep = CertReport {
         raw_cert_der: Some(EMBEDDED_SAMPLE_MTC_DER.to_vec()),
@@ -811,9 +1100,14 @@ pub fn verify_bundled_sample_json() -> String {
                 Some((
                     "OFFLINE SELF-TEST OK".to_string(),
                     200,
-                    format!("Source: embedded test-pki/mtc.der ({} bytes)", EMBEDDED_SAMPLE_MTC_DER.len()),
-                    b"Offline cryptographic verification of bundled test-pki/mtc.der succeeded!\n\nMerkle inclusion proof (RFC 9162) and ML-DSA-65 cosignature (FIPS 204) verified natively on this Android device.".to_vec(),
+                    format!(
+                        "Source: bundled test-pki/mtc.der ({} bytes)",
+                        EMBEDDED_SAMPLE_MTC_DER.len()
+                    ),
+                    b"Offline cryptographic verification of bundled test-pki/mtc.der succeeded!\n\nMerkle inclusion proof (RFC 9162) and ML-DSA-65 cosignature (FIPS 204) verified natively on this Android device."
+                        .to_vec(),
                 )),
+                None,
                 None,
                 started.elapsed().as_millis(),
             )
@@ -832,6 +1126,7 @@ pub fn verify_bundled_sample_json() -> String {
                 None,
                 None,
                 Some(&format!("Offline sample verification failed: {e}")),
+                None,
                 started.elapsed().as_millis(),
             )
         }
@@ -844,9 +1139,13 @@ pub fn engine_info_json() -> String {
     push_kv_str(&mut out, "version", VERSION, false);
     push_kv_str(&mut out, "draft", mtc::DRAFT, true);
     push_kv_str(&mut out, "oid", ID_ALG_MTC_PROOF_OID, true);
-    push_kv_str(&mut out, "defaultLogId", "32473.100.0.1", true);
-    push_kv_str(&mut out, "defaultCosignerId", "32473.1", true);
-    push_kv_num(&mut out, "defaultQuorum", 1, true);
+    push_kv_str(&mut out, "bootstrapAnchorsPath", BOOTSTRAP_ANCHORS_PATH, true);
+    push_kv_str(
+        &mut out,
+        "bootstrapCosignerKeyPath",
+        BOOTSTRAP_COSIGNER_KEY_PATH,
+        true,
+    );
     out.push('}');
     out
 }
@@ -902,6 +1201,16 @@ fn push_kv_num<N: std::fmt::Display>(out: &mut String, key: &str, val: N, comma:
     let _ = write!(out, "{val}");
 }
 
+fn bootstrap_error_json(msg: &str, elapsed_ms: u128) -> String {
+    let mut out = String::new();
+    out.push('{');
+    push_kv_bool(&mut out, "ok", false, false);
+    push_kv_num(&mut out, "elapsedMs", elapsed_ms, true);
+    push_kv_str(&mut out, "error", msg, true);
+    out.push('}');
+    out
+}
+
 fn error_json(msg: &str, elapsed_ms: u128) -> String {
     let mut out = String::new();
     out.push('{');
@@ -924,6 +1233,7 @@ fn build_result_json(
     cipher_suite: Option<&str>,
     http: Option<(String, i32, String, Vec<u8>)>,
     error: Option<&str>,
+    bootstrapped: Option<&BootstrappedAnchors>,
     elapsed_ms: u128,
 ) -> String {
     let mut out = String::new();
@@ -962,21 +1272,58 @@ fn build_result_json(
         push_kv_num(&mut out, "verifiedCosigners", ver.verified_cosigners.len(), true);
     }
 
+    if let Some(b) = bootstrapped {
+        out.push_str(",\"bootstrappedAnchors\":{");
+        push_kv_str(&mut out, "origin", &b.origin, false);
+        push_kv_str(&mut out, "logId", &b.anchors.log_id.to_oid_dotted(), true);
+        let cid = b
+            .anchors
+            .cosigners
+            .first()
+            .map(|c| c.id.to_oid_dotted())
+            .unwrap_or_default();
+        push_kv_str(&mut out, "cosignerId", &cid, true);
+        push_kv_num(&mut out, "quorum", b.anchors.quorum, true);
+        push_kv_str(&mut out, "cosignerKeyHex", &b.cosigner_key_hex, true);
+        push_kv_str(&mut out, "cosignerKeySha256", &b.cosigner_key_sha256, true);
+        out.push('}');
+    }
+
     if let Some(insp) = &rep.inspected {
         out.push_str(",\"mtc\":{");
         push_kv_str(&mut out, "sigAlgOid", ID_ALG_MTC_PROOF_OID, false);
-        push_kv_str(&mut out, "serialHex", &format!("0x{:016x}", insp.parsed.serial), true);
+        push_kv_str(
+            &mut out,
+            "serialHex",
+            &format!("0x{:016x}", insp.parsed.serial),
+            true,
+        );
         push_kv_num(&mut out, "logNumber", insp.log_number, true);
         push_kv_num(&mut out, "index", insp.index, true);
         push_kv_str(&mut out, "issuer", &der::format_dn(&insp.parsed.issuer_der), true);
-        push_kv_str(&mut out, "subject", &der::format_dn(&insp.parsed.subject_der), true);
-        push_kv_str(&mut out, "validity", &der::format_validity(&insp.parsed.validity_der), true);
+        push_kv_str(
+            &mut out,
+            "subject",
+            &der::format_dn(&insp.parsed.subject_der),
+            true,
+        );
+        push_kv_str(
+            &mut out,
+            "validity",
+            &der::format_validity(&insp.parsed.validity_der),
+            true,
+        );
         push_kv_str(&mut out, "spkiAlgOid", &insp.spki_alg_oid, true);
         push_kv_str(&mut out, "spkiHash", &hex(&insp.spki_hash), true);
         push_kv_str(&mut out, "leafHash", &hex(&insp.leaf_hash), true);
         push_kv_num(&mut out, "subtreeStart", insp.parsed.proof.start, true);
         push_kv_num(&mut out, "subtreeEnd", insp.parsed.proof.end, true);
-        push_kv_num(&mut out, "inclusionProofHashes", insp.inclusion_proof_hashes, true);
+        push_kv_num(
+            &mut out,
+            "inclusionProofHashes",
+            insp.inclusion_proof_hashes,
+            true,
+        );
         push_kv_str(&mut out, "subtreeHash", &hex(&insp.subtree_hash), true);
 
         out.push_str(",\"cosignatures\":[");
@@ -1026,6 +1373,41 @@ mod tests {
         assert!(json.contains("\"logNumber\":1"), "got: {json}");
         assert!(json.contains("\"index\":0"), "got: {json}");
         assert!(json.contains("\"verifiedCosigners\":1"), "got: {json}");
+    }
+
+    #[test]
+    fn bootstrap_allowlist_only_permits_the_two_anchor_files() {
+        assert!(is_allowed_bootstrap_path("/test-pki/anchors.txt"));
+        assert!(is_allowed_bootstrap_path("/test-pki/cosigner-pub.der"));
+        assert!(!is_allowed_bootstrap_path("/test-pki/mtc.der"));
+        assert!(!is_allowed_bootstrap_path("/test-pki/demo-pki.bin"));
+        assert!(!is_allowed_bootstrap_path("/test-pki/../demo-pki.bin"));
+        assert!(!is_allowed_bootstrap_path("/test-pki/anchors.txt?foo=bar"));
+        assert!(!is_allowed_bootstrap_path("/"));
+    }
+
+    #[test]
+    fn bootstrap_builder_accepts_valid_anchors_and_spki_only() {
+        let (anchors, raw_pk) =
+            build_anchors_from_bootstrap(EMBEDDED_ANCHORS_TXT.as_bytes(), EMBEDDED_COSIGNER_PUB_DER)
+                .expect("valid anchors.txt + SPKI");
+        assert_eq!(anchors.log_id.to_oid_dotted(), "32473.100.0.1");
+        assert_eq!(anchors.cosigners.len(), 1);
+        assert_eq!(anchors.cosigners[0].id.to_oid_dotted(), "32473.1");
+        assert_eq!(anchors.quorum, 1);
+        assert_eq!(raw_pk.len(), 1952);
+
+        verify_standalone_mtc(EMBEDDED_SAMPLE_MTC_DER, &anchors)
+            .expect("bootstrapped anchors must verify sample MTC");
+
+        // Reject non-SPKI garbage
+        assert!(
+            build_anchors_from_bootstrap(EMBEDDED_ANCHORS_TXT.as_bytes(), b"not-a-der-spki").is_err()
+        );
+        // Reject raw 1952-byte key without SPKI wrapper (bootstrap expects SPKI)
+        assert!(
+            build_anchors_from_bootstrap(EMBEDDED_ANCHORS_TXT.as_bytes(), &raw_pk).is_err()
+        );
     }
 
     #[test]
