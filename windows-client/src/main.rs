@@ -33,8 +33,14 @@ const SIG_SCHEME_MLDSA65: SignatureScheme = SignatureScheme::Unknown(0x0905);
 /// Version of this standalone Windows client, from `windows-client/Cargo.toml`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The only two paths permitted when bootstrapping public trust anchors from a server over HTTPS.
+const BOOTSTRAP_ANCHORS_PATH: &str = "/test-pki/anchors.txt";
+const BOOTSTRAP_COSIGNER_PUB_PATH: &str = "/test-pki/cosigner-pub.der";
+const MAX_BOOTSTRAP_BODY_BYTES: usize = 16 * 1024;
+const MLDSA65_PUBKEY_LEN: usize = 1952;
+
 /// Embedded fallback copy of the repository's public `test-pki/` anchors and cosigner key,
-/// compiled in automatically by `build.rs` when `../test-pki/` is present at build time.
+/// used only for offline `--verify-cert` when no local `test-pki/` directory is found.
 #[cfg(has_embedded_test_pki)]
 const EMBEDDED_ANCHORS_TXT: &str = include_str!("../../test-pki/anchors.txt");
 #[cfg(has_embedded_test_pki)]
@@ -255,14 +261,14 @@ USAGE:
 OPTIONS:
   --sni <name>               Override TLS SNI and HTTP Host header
   --anchors-dir <dir>        Load trust anchors from <dir>/anchors.txt + cosigner key
-                             (default: auto-discover test-pki/, or embedded test-pki)
+                             instead of fetching /test-pki/{{anchors.txt,cosigner-pub.der}}
   --log-id <oid|hex>         Override issuance log trust anchor ID (e.g. 32473.100.0.1)
   --cosigner <oid|hex>=<key> Override trusted ML-DSA-65 cosigner(s) (repeatable).
                              <key> is a file path (raw 1952B, hex, or PEM/DER SPKI)
                              or an inline hex string.
   --quorum <n>               Override required trusted cosignatures
-  --inspect                  Connect and inspect the server's MTC without verifying
-                             cosignatures against trusted keys
+  --inspect                  Connect and inspect the server's MTC without bootstrapping
+                             or verifying cosignatures against trusted keys
   --dump-cert <path>         Save the server's leaf certificate DER to <path>
   --verify-cert <path>       Offline verify/inspect a DER or PEM certificate file
   --timeout <secs>           Socket timeout in seconds (default: 10)
@@ -273,7 +279,7 @@ OPTIONS:
 EXAMPLES:
   mtc-client https://mtc.test:18443
   mtc-client https://mtc.test:18443 --inspect
-  mtc-client https://mtc.test:18443 --log-id 32473.100.0.1 --cosigner 32473.1=test-pki/cosigner-pub.der
+  mtc-client https://mtc.test:18443 --anchors-dir test-pki
   mtc-client --verify-cert test-pki/mtc.der
 ",
         VERSION, mtc::DRAFT
@@ -433,7 +439,7 @@ fn load_cert_der(path: &PathBuf) -> Result<Vec<u8>, String> {
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let clean: String = s.chars().filter(|c| !c.is_whitespace() && *c != ':').collect();
     let clean = clean.strip_prefix("0x").unwrap_or(&clean);
-    if clean.is_empty() || clean.len() % 2 != 0 {
+    if clean.is_empty() || !clean.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(clean.len() / 2);
@@ -564,17 +570,233 @@ fn parse_anchors_txt(text: &str) -> Result<ParsedAnchorsTxt, String> {
     })
 }
 
-#[cfg(has_embedded_test_pki)]
-fn extract_mldsa65_pub(raw: &[u8]) -> Result<Vec<u8>, String> {
-    if raw.len() == 1952 {
-        return Ok(raw.to_vec());
+fn extract_mldsa65_pub_from_spki(spki_der: &[u8]) -> Result<Vec<u8>, String> {
+    let (_oid, pk) = parse_spki(spki_der)
+        .map_err(|e| format!("cosigner-pub.der is not a valid DER SubjectPublicKeyInfo: {e}"))?;
+    if pk.len() != MLDSA65_PUBKEY_LEN {
+        return Err(format!(
+            "unexpected ML-DSA-65 public key length in SPKI ({} bytes; expected {MLDSA65_PUBKEY_LEN})",
+            pk.len()
+        ));
     }
-    if let Ok((_oid, pk)) = parse_spki(raw) {
-        return Ok(pk);
+    Ok(pk)
+}
+
+fn is_allowed_bootstrap_path(path: &str) -> bool {
+    matches!(path, BOOTSTRAP_ANCHORS_PATH | BOOTSTRAP_COSIGNER_PUB_PATH)
+}
+
+fn parse_http_200_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed HTTP response: missing header terminator")?;
+    let header_text = std::str::from_utf8(&raw[..sep])
+        .map_err(|_| "malformed HTTP response: non-UTF-8 headers")?;
+    let mut lines = header_text.split("\r\n");
+    let status_line = lines.next().ok_or("malformed HTTP response: empty status line")?;
+    let mut status_parts = status_line.split_whitespace();
+    let proto = status_parts.next().unwrap_or("");
+    let code = status_parts.next().unwrap_or("");
+    if !proto.starts_with("HTTP/1.") || code != "200" {
+        return Err(format!("unexpected HTTP status '{status_line}' (expected 200 OK)"));
     }
-    Err(format!(
-        "unexpected cosigner public key format ({} bytes; expected 1952-byte raw key or DER SPKI)",
-        raw.len()
+
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            let lname = name.trim().to_ascii_lowercase();
+            let v = val.trim();
+            if lname == "content-length" {
+                content_length = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid Content-Length '{v}'"))?,
+                );
+            } else if lname == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+        }
+    }
+
+    let raw_body = &raw[sep + 4..];
+    let body = if chunked {
+        decode_chunked_body(raw_body, MAX_BOOTSTRAP_BODY_BYTES)?
+    } else if let Some(cl) = content_length {
+        if cl > MAX_BOOTSTRAP_BODY_BYTES {
+            return Err(format!(
+                "bootstrap response too large ({cl} bytes > {MAX_BOOTSTRAP_BODY_BYTES})"
+            ));
+        }
+        if raw_body.len() < cl {
+            return Err(format!(
+                "truncated HTTP body (got {} bytes, expected {cl})",
+                raw_body.len()
+            ));
+        }
+        raw_body[..cl].to_vec()
+    } else {
+        if raw_body.len() > MAX_BOOTSTRAP_BODY_BYTES {
+            return Err(format!(
+                "bootstrap response too large ({} bytes > {MAX_BOOTSTRAP_BODY_BYTES})",
+                raw_body.len()
+            ));
+        }
+        raw_body.to_vec()
+    };
+
+    if body.is_empty() {
+        return Err("empty HTTP response body".into());
+    }
+    Ok(body)
+}
+
+fn decode_chunked_body(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = input
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("malformed chunked encoding: missing chunk size CRLF")?;
+        let size_line = std::str::from_utf8(&input[..crlf])
+            .map_err(|_| "malformed chunked encoding: non-UTF-8 chunk size")?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("malformed chunked encoding: invalid size '{size_hex}'"))?;
+        input = &input[crlf + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err(format!("chunked body exceeds {max_bytes} bytes"));
+        }
+        if input.len() < chunk_len + 2 || &input[chunk_len..chunk_len + 2] != b"\r\n" {
+            return Err("malformed chunked encoding: truncated chunk".into());
+        }
+        out.extend_from_slice(&input[..chunk_len]);
+        input = &input[chunk_len + 2..];
+    }
+    Ok(out)
+}
+
+fn read_bounded(stream: &mut impl Read, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() + n > max_bytes {
+                    return Err(format!("HTTP response exceeded {max_bytes} byte safety limit"));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() => break,
+            Err(e) => {
+                if !out.is_empty() {
+                    break;
+                }
+                return Err(format!("TLS read failed: {e}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn fetch_bootstrap_file(
+    sock_addr: std::net::SocketAddr,
+    server_name: ServerName<'static>,
+    host_header: &str,
+    path: &str,
+    timeout: Duration,
+    insecure_skip_tls_sig: bool,
+) -> Result<Vec<u8>, String> {
+    if !is_allowed_bootstrap_path(path) {
+        return Err(format!("refusing disallowed bootstrap path '{path}'"));
+    }
+
+    let provider = rustls_rustcrypto::provider();
+    let report = Arc::new(Mutex::new(CertReport::default()));
+    let verifier = Arc::new(MtcServerCertVerifier {
+        anchors: None,
+        inspect_only: true,
+        insecure_skip_tls_sig,
+        algs: provider.signature_verification_algorithms,
+        report,
+    });
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS config error: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+
+    let tcp = TcpStream::connect_timeout(&sock_addr, timeout)
+        .map_err(|e| format!("TCP connect failed while fetching {path}: {e}"))?;
+    tcp.set_read_timeout(Some(timeout)).ok();
+    tcp.set_write_timeout(Some(timeout)).ok();
+
+    let conn = ClientConnection::new(Arc::new(config), server_name)
+        .map_err(|e| format!("TLS client init failed while fetching {path}: {e}"))?;
+    let mut tls = StreamOwned::new(conn, tcp);
+
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: mtc-windows-client/{VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(req.as_bytes())
+        .and_then(|_| tls.flush())
+        .map_err(|e| format!("HTTPS bootstrap request for {path} failed: {e}"))?;
+
+    let raw = read_bounded(&mut tls, MAX_BOOTSTRAP_BODY_BYTES + 8192)?;
+    parse_http_200_body(&raw).map_err(|e| format!("bootstrap fetch {path} failed: {e}"))
+}
+
+fn bootstrap_anchors_over_https(
+    sock_addr: std::net::SocketAddr,
+    server_name: &ServerName<'static>,
+    host_header: &str,
+    timeout: Duration,
+    insecure_skip_tls_sig: bool,
+) -> Result<(TrustAnchors, String), String> {
+    println!(
+        "Bootstrapping anchors from https://{host_header}{BOOTSTRAP_ANCHORS_PATH} and {BOOTSTRAP_COSIGNER_PUB_PATH} ..."
+    );
+    let anchors_bytes = fetch_bootstrap_file(
+        sock_addr,
+        server_name.clone(),
+        host_header,
+        BOOTSTRAP_ANCHORS_PATH,
+        timeout,
+        insecure_skip_tls_sig,
+    )?;
+    let anchors_txt = std::str::from_utf8(&anchors_bytes)
+        .map_err(|_| "bootstrap anchors.txt is not valid UTF-8")?;
+    let parsed = parse_anchors_txt(anchors_txt)?;
+
+    // Always fetch strictly `/test-pki/cosigner-pub.der` — never any other path from `/test-pki/`.
+    let spki_bytes = fetch_bootstrap_file(
+        sock_addr,
+        server_name.clone(),
+        host_header,
+        BOOTSTRAP_COSIGNER_PUB_PATH,
+        timeout,
+        insecure_skip_tls_sig,
+    )?;
+    let public_key = extract_mldsa65_pub_from_spki(&spki_bytes)?;
+
+    let anchors = TrustAnchors::new(
+        parsed.log_id,
+        vec![TrustedCosigner {
+            id: parsed.cosigner_id,
+            public_key,
+        }],
+        parsed.quorum,
+    )
+    .map_err(|e| format!("invalid bootstrapped trust anchors: {e}"))?;
+
+    Ok((
+        anchors,
+        format!("https://{host_header}/test-pki/{{anchors.txt,cosigner-pub.der}}"),
     ))
 }
 
@@ -601,7 +823,7 @@ fn load_anchors_from_dir(dir: &Path) -> Result<(TrustAnchors, String), String> {
 #[cfg(has_embedded_test_pki)]
 fn load_embedded_anchors() -> Result<(TrustAnchors, String), String> {
     let parsed = parse_anchors_txt(EMBEDDED_ANCHORS_TXT)?;
-    let public_key = extract_mldsa65_pub(EMBEDDED_COSIGNER_PUB_DER)?;
+    let public_key = extract_mldsa65_pub_from_spki(EMBEDDED_COSIGNER_PUB_DER)?;
     let anchors = TrustAnchors::new(
         parsed.log_id,
         vec![TrustedCosigner {
@@ -655,41 +877,11 @@ fn describe_anchors(anchors: &TrustAnchors, source: &str) -> String {
     )
 }
 
-fn resolve_anchors(args: &Args) -> Result<(Option<TrustAnchors>, String), String> {
-    let has_manual = args.anchors_dir.is_some()
-        || args.log_id.is_some()
-        || !args.cosigners.is_empty()
-        || args.quorum.is_some();
-
-    if args.inspect && !has_manual {
-        return Ok((None, "skipped (--inspect)".to_string()));
-    }
-
-    // If both --log-id and --cosigner are provided without --anchors-dir, build directly
-    // from CLI flags without requiring test-pki/ to exist on disk.
-    if args.anchors_dir.is_none() && args.log_id.is_some() && !args.cosigners.is_empty() {
-        let log_id = parse_trust_anchor_id(args.log_id.as_deref().unwrap())?;
-        let mut cosigners = Vec::new();
-        for (oid, key_spec) in &args.cosigners {
-            let id = parse_trust_anchor_id(oid)?;
-            let public_key = load_key_bytes(key_spec)?;
-            cosigners.push(TrustedCosigner { id, public_key });
-        }
-        let quorum = args.quorum.unwrap_or(1);
-        let anchors = TrustAnchors::new(log_id, cosigners, quorum)
-            .map_err(|e| format!("invalid trust anchor configuration: {e}"))?;
-        let desc = describe_anchors(&anchors, "CLI flags");
-        return Ok((Some(anchors), desc));
-    }
-
-    let (base, mut source) = if let Some(dir) = &args.anchors_dir {
-        load_anchors_from_dir(dir)?
-    } else if let Some(dir) = discover_test_pki_dir() {
-        load_anchors_from_dir(&dir)?
-    } else {
-        load_embedded_anchors()?
-    };
-
+fn apply_cli_overrides(
+    args: &Args,
+    base: TrustAnchors,
+    mut source: String,
+) -> Result<(TrustAnchors, String), String> {
     let mut log_id = base.log_id;
     let mut cosigners = base.cosigners;
     let mut quorum = base.quorum;
@@ -725,6 +917,47 @@ fn resolve_anchors(args: &Args) -> Result<(Option<TrustAnchors>, String), String
     let anchors = TrustAnchors::new(log_id, cosigners, quorum)
         .map_err(|e| format!("invalid trust anchor configuration: {e}"))?;
     let desc = describe_anchors(&anchors, &source);
+    Ok((anchors, desc))
+}
+
+fn resolve_direct_cli_anchors(args: &Args) -> Result<Option<(TrustAnchors, String)>, String> {
+    if args.anchors_dir.is_none() && args.log_id.is_some() && !args.cosigners.is_empty() {
+        let log_id = parse_trust_anchor_id(args.log_id.as_deref().unwrap())?;
+        let mut cosigners = Vec::new();
+        for (oid, key_spec) in &args.cosigners {
+            let id = parse_trust_anchor_id(oid)?;
+            let public_key = load_key_bytes(key_spec)?;
+            cosigners.push(TrustedCosigner { id, public_key });
+        }
+        let quorum = args.quorum.unwrap_or(1);
+        let anchors = TrustAnchors::new(log_id, cosigners, quorum)
+            .map_err(|e| format!("invalid trust anchor configuration: {e}"))?;
+        let desc = describe_anchors(&anchors, "CLI flags");
+        return Ok(Some((anchors, desc)));
+    }
+    Ok(None)
+}
+
+fn resolve_offline_anchors(args: &Args) -> Result<(Option<TrustAnchors>, String), String> {
+    let has_manual = args.anchors_dir.is_some()
+        || args.log_id.is_some()
+        || !args.cosigners.is_empty()
+        || args.quorum.is_some();
+
+    if args.inspect && !has_manual {
+        return Ok((None, "skipped (--inspect)".to_string()));
+    }
+    if let Some((anchors, desc)) = resolve_direct_cli_anchors(args)? {
+        return Ok((Some(anchors), desc));
+    }
+    let (base, source) = if let Some(dir) = &args.anchors_dir {
+        load_anchors_from_dir(dir)?
+    } else if let Some(dir) = discover_test_pki_dir() {
+        load_anchors_from_dir(&dir)?
+    } else {
+        load_embedded_anchors()?
+    };
+    let (anchors, desc) = apply_cli_overrides(args, base, source)?;
     Ok((Some(anchors), desc))
 }
 
@@ -794,22 +1027,56 @@ fn run_offline(
     }
 }
 
-fn run_network(
-    args: &Args,
-    anchors: Option<TrustAnchors>,
-    anchors_desc: &str,
-) -> Result<(), String> {
+fn run_network(args: &Args) -> Result<(), String> {
     let target_str = args
         .target
         .as_deref()
         .ok_or("missing target URL or host:port (use --help for usage)")?;
     let (host, port, path) = parse_target(target_str)?;
     let sni_str = args.sni.clone().unwrap_or_else(|| host.clone());
-    let server_name = if let Ok(ip) = sni_str.parse::<IpAddr>() {
+    let server_name: ServerName<'static> = if let Ok(ip) = sni_str.parse::<IpAddr>() {
         ServerName::IpAddress(ip.into())
     } else {
         ServerName::try_from(sni_str.clone())
             .map_err(|_| format!("invalid server name '{sni_str}'"))?
+    };
+
+    let addr_str = format!("{host}:{port}");
+    let host_header = if port == 443 {
+        sni_str.clone()
+    } else {
+        format!("{sni_str}:{port}")
+    };
+    let timeout = Duration::from_secs(args.timeout_secs);
+    let sock_addr = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS/address resolution failed for '{addr_str}': {e}"))?
+        .next()
+        .ok_or_else(|| format!("no socket address resolved for '{addr_str}'"))?;
+
+    let has_manual = args.anchors_dir.is_some()
+        || args.log_id.is_some()
+        || !args.cosigners.is_empty()
+        || args.quorum.is_some();
+
+    let (anchors, anchors_desc) = if args.inspect && !has_manual {
+        (None, "skipped (--inspect)".to_string())
+    } else if let Some((direct, desc)) = resolve_direct_cli_anchors(args)? {
+        (Some(direct), desc)
+    } else if let Some(dir) = &args.anchors_dir {
+        let (base, source) = load_anchors_from_dir(dir)?;
+        let (final_anchors, desc) = apply_cli_overrides(args, base, source)?;
+        (Some(final_anchors), desc)
+    } else {
+        let (base, source) = bootstrap_anchors_over_https(
+            sock_addr,
+            &server_name,
+            &host_header,
+            timeout,
+            args.insecure_skip_tls_sig,
+        )?;
+        let (final_anchors, desc) = apply_cli_overrides(args, base, source)?;
+        (Some(final_anchors), desc)
     };
 
     let inspect_only = anchors.is_none();
@@ -830,15 +1097,8 @@ fn run_network(
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
 
-    let addr_str = format!("{host}:{port}");
     println!("Connecting to {addr_str} (SNI={sni_str}, path={path}) ...");
     println!("Trust Anchors       : {anchors_desc}");
-    let timeout = Duration::from_secs(args.timeout_secs);
-    let sock_addr = addr_str
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS/address resolution failed for '{addr_str}': {e}"))?
-        .next()
-        .ok_or_else(|| format!("no socket address resolved for '{addr_str}'"))?;
     let tcp = TcpStream::connect_timeout(&sock_addr, timeout)
         .map_err(|e| format!("TCP connect to {addr_str} failed: {e}"))?;
     tcp.set_read_timeout(Some(timeout)).ok();
@@ -848,11 +1108,6 @@ fn run_network(
         .map_err(|e| format!("TLS client init failed: {e}"))?;
     let mut tls = StreamOwned::new(conn, tcp);
 
-    let host_header = if port == 443 {
-        sni_str.clone()
-    } else {
-        format!("{sni_str}:{port}")
-    };
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: mtc-windows-client/{VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
@@ -947,17 +1202,16 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let (anchors, anchors_desc) = match resolve_anchors(&args) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            std::process::exit(2);
-        }
-    };
     let res = if let Some(cert_path) = &args.verify_cert {
-        run_offline(cert_path, anchors.as_ref(), &anchors_desc)
+        match resolve_offline_anchors(&args) {
+            Ok((anchors, anchors_desc)) => run_offline(cert_path, anchors.as_ref(), &anchors_desc),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(2);
+            }
+        }
     } else {
-        run_network(&args, anchors, &anchors_desc)
+        run_network(&args)
     };
     if let Err(e) = res {
         eprintln!("Error: {e}");
@@ -978,6 +1232,31 @@ mod tests {
             changelog.contains(&heading),
             "windows-client/CHANGELOG.md has no `{heading}` entry"
         );
+    }
+
+    #[test]
+    fn bootstrap_allowlist_permits_only_two_files() {
+        assert!(is_allowed_bootstrap_path("/test-pki/anchors.txt"));
+        assert!(is_allowed_bootstrap_path("/test-pki/cosigner-pub.der"));
+        assert!(!is_allowed_bootstrap_path("/test-pki/mtc.der"));
+        assert!(!is_allowed_bootstrap_path("/test-pki/../demo-pki.bin"));
+        assert!(!is_allowed_bootstrap_path("/test-pki/private.key"));
+        assert!(!is_allowed_bootstrap_path("/"));
+    }
+
+    #[test]
+    fn parse_http_200_body_handles_plain_chunked_and_errors() {
+        let plain = b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 4\r\n\r\n\x00\x01\xff\xfe";
+        assert_eq!(parse_http_200_body(plain).unwrap(), vec![0x00, 0x01, 0xff, 0xfe]);
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        assert_eq!(parse_http_200_body(chunked).unwrap(), b"abcde");
+
+        let redirect = b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n";
+        assert!(parse_http_200_body(redirect).is_err());
+
+        let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope";
+        assert!(parse_http_200_body(not_found).is_err());
     }
 
     #[test]
@@ -1033,7 +1312,7 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
             timeout_secs: 10,
             insecure_skip_tls_sig: false,
         };
-        let (anchors, _) = resolve_anchors(&args).expect("manual override anchors");
+        let (anchors, _) = resolve_offline_anchors(&args).expect("manual override anchors");
         let anchors = anchors.expect("anchors present");
         assert_eq!(anchors.log_id.to_oid_dotted(), "32473.100.0.1");
         assert_eq!(anchors.cosigners[0].id.to_oid_dotted(), "32473.1");

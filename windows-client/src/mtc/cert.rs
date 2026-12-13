@@ -281,6 +281,7 @@ pub fn verify_standalone_mtc(
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn build_standalone_cert_for_test(
     log_number: u16,
     index: u64,
