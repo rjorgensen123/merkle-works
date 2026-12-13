@@ -42,6 +42,19 @@ independently of the root crate.
   ASCII becomes `\u{<hex>}` and the backslash becomes `\\`; the body preview keeps its
   line breaks, LF or CRLF, as line feeds. Before, control characters and terminal escape
   sequences from the server reached the terminal.
+- A response with neither `Content-Length` nor chunked transfer coding is complete only
+  when the connection ended with a TLS `close_notify`; when it ended without one, the
+  fetch fails with `incomplete HTTP response: it has neither Content-Length nor chunked
+  transfer coding, and the connection ended without a TLS close_notify`, for the main
+  fetch and the bootstrap fetch alike. Before, a connection that ended without
+  `close_notify` was taken as the end of the response, so a response cut short was
+  accepted as whole.
+- The error text of a failed TLS handshake, write or read is escaped like other text from
+  the remote party before it is printed, since a rustls error can quote names from the
+  peer's certificate. The `hostname mismatch` error quotes the certificate CN as `'<cn>'`,
+  or says that no CN could be read, instead of in Rust's debug form, so the CN is escaped
+  once. Before, control characters and terminal escape sequences in such an error reached
+  the terminal.
 
 ## [0.1.0] — 2026-12-13
 

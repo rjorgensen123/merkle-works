@@ -456,7 +456,8 @@ impl RequestDeadline {
 
     /// The error of a failed I/O call of this request: the time-limit error when the call
     /// ran into the socket timeout set from the deadline (`WouldBlock` on Unix) or timed
-    /// out (`TimedOut`) after the deadline; otherwise `{what}: {e}`.
+    /// out (`TimedOut`) after the deadline; otherwise `{what}: {e}`, with the text of `e`
+    /// escaped, since the error of a failed TLS handshake can quote the peer's certificate.
     fn io_error(&self, what: &str, e: std::io::Error) -> String {
         let limit_reached = match e.kind() {
             std::io::ErrorKind::WouldBlock => true,
@@ -466,7 +467,7 @@ impl RequestDeadline {
         if limit_reached {
             self.exceeded()
         } else {
-            format!("{what}: {e}")
+            format!("{what}: {}", escape_remote_text(&e.to_string(), false))
         }
     }
 }
@@ -562,7 +563,24 @@ fn decode_chunked_body(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, St
     Ok(out)
 }
 
-fn parse_http_response(raw: &[u8], max_bytes: usize) -> Result<(u16, Vec<u8>), String> {
+/// How the response stream ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamEnd {
+    /// The stream ended with a proper close (for TLS, the peer's `close_notify`).
+    Closed,
+    /// The connection ended without a TLS `close_notify` (`UnexpectedEof`).
+    UnexpectedEof,
+}
+
+/// The error of a response with neither `Content-Length` nor chunked transfer coding whose
+/// connection ended without a proper TLS close: its end cannot be told from a cut.
+const UNFRAMED_RESPONSE_WITHOUT_CLOSE: &str = "incomplete HTTP response: it has neither Content-Length nor chunked transfer coding, and the connection ended without a TLS close_notify";
+
+fn parse_http_response(
+    raw: &[u8],
+    max_bytes: usize,
+    end: StreamEnd,
+) -> Result<(u16, Vec<u8>), String> {
     let pos = find_subslice(raw, b"\r\n\r\n").ok_or("no header terminator")?;
     let head = std::str::from_utf8(&raw[..pos]).map_err(|_| "non-UTF-8 headers")?;
     let mut lines = head.lines();
@@ -594,6 +612,9 @@ fn parse_http_response(raw: &[u8], max_bytes: usize) -> Result<(u16, Vec<u8>), S
         }
         body_raw[..cl].to_vec()
     } else {
+        if end == StreamEnd::UnexpectedEof {
+            return Err(UNFRAMED_RESPONSE_WITHOUT_CLOSE.to_string());
+        }
         body_raw.to_vec()
     };
     if body.len() > max_bytes {
@@ -617,20 +638,22 @@ fn http_get(
         .map_err(|e| deadline.io_error("TLS write", e))?;
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
-    loop {
+    let end = loop {
         match tls.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => break StreamEnd::Closed,
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
                 if raw.len() > max_bytes + 16384 {
                     return Err("response too large".to_string());
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break StreamEnd::UnexpectedEof;
+            }
             Err(e) => return Err(deadline.io_error("TLS read", e)),
         }
-    }
-    parse_http_response(&raw, max_bytes)
+    };
+    parse_http_response(&raw, max_bytes, end)
 }
 
 // ── Certificate verifiers ────────────────────────────────────────────────────
@@ -781,7 +804,9 @@ impl ServerCertVerifier for MtcVerifier {
                 };
             }
         };
-        // Name binding: subject CN must match the SNI name.
+        // Name binding: subject CN must match the SNI name. The error quotes the CN
+        // unescaped; it reaches the user as a handshake error, which
+        // `RequestDeadline::io_error` escapes.
         if let Some(want) = &self.expect_name {
             let cn = extract_cn(&parsed.subject_der);
             let ok = cn
@@ -790,10 +815,14 @@ impl ServerCertVerifier for MtcVerifier {
                 .unwrap_or(false);
             rep.name_ok = Some(ok);
             if !ok {
-                return Err(Error::General(format!(
-                    "hostname mismatch: certificate CN is {:?}, expected '{want}'",
-                    cn
-                )));
+                return Err(Error::General(match cn {
+                    Some(cn) => {
+                        format!("hostname mismatch: certificate CN is '{cn}', expected '{want}'")
+                    }
+                    None => format!(
+                        "hostname mismatch: no CN could be read from the certificate, expected '{want}'"
+                    ),
+                }));
             }
         }
         // Validity window (relying-party duty, draft §7.2 last paragraph).
@@ -1250,7 +1279,7 @@ mod tests {
     #[test]
     fn chunked_body_decodes() {
         let raw = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        let (code, body) = parse_http_response(raw, 1024).unwrap();
+        let (code, body) = parse_http_response(raw, 1024, StreamEnd::Closed).unwrap();
         assert_eq!(code, 200);
         assert_eq!(body, b"hello world");
     }
@@ -1273,9 +1302,27 @@ mod tests {
     #[test]
     fn http_response_with_content_length() {
         let raw = b"HTTP/1.1 404 Not Found\r\ncontent-length: 9\r\n\r\nnot found";
-        let (code, body) = parse_http_response(raw, 1024).unwrap();
+        let (code, body) = parse_http_response(raw, 1024, StreamEnd::Closed).unwrap();
         assert_eq!(code, 404);
         assert_eq!(body, b"not found");
+    }
+
+    #[test]
+    fn unframed_response_is_complete_only_after_a_proper_close() {
+        let unframed = b"HTTP/1.1 200 OK\r\n\r\nhello";
+        assert_eq!(
+            parse_http_response(unframed, 1024, StreamEnd::UnexpectedEof),
+            Err(UNFRAMED_RESPONSE_WITHOUT_CLOSE.to_string())
+        );
+        assert_eq!(
+            parse_http_response(unframed, 1024, StreamEnd::Closed),
+            Ok((200, b"hello".to_vec()))
+        );
+        let with_length = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";
+        assert_eq!(
+            parse_http_response(with_length, 1024, StreamEnd::UnexpectedEof),
+            Ok((200, b"hello".to_vec()))
+        );
     }
 
     #[test]
@@ -1336,6 +1383,25 @@ mod tests {
         assert_eq!(time_to_unix(0x17, "2é010100000Z".as_bytes()), None);
         assert_eq!(time_to_unix(0x17, b"26010100000aZ"), None);
         assert_eq!(time_to_unix(0x18, "20é0101000000Z".as_bytes()), None);
+        // Exactly 12 (UTCTime) or 14 (GeneralizedTime) digits and `Z`: no bytes after the
+        // `Z`, no other zone, no short form.
+        for (tag, field) in [
+            (0x17, &b"260101000000Z0"[..]),
+            (0x17, b"260101000000+0100"),
+            (0x17, b"260101000000+"),
+            (0x17, b"2601010000Z"),
+            (0x18, b"20260101000000Z0"),
+            (0x18, b"20260101000000+0100"),
+            (0x18, b"20260101000000+"),
+            (0x18, b"202601010000Z"),
+        ] {
+            assert_eq!(
+                time_to_unix(tag, field),
+                None,
+                "{}",
+                String::from_utf8_lossy(field)
+            );
+        }
     }
 
     #[test]
