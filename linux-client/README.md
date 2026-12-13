@@ -36,8 +36,9 @@ mtc-linux-client mtc www.cloudflare.com
 mtc-linux-client x509 www.example.com
 ```
 
-Options: `--sni`, `--path`, `--anchors-dir`, `--timeout`, `--insecure-no-name-check`,
-`--insecure-no-time-check`. See `--help`.
+Options: `--sni`, `--path`, `--anchors-dir`, `--timeout` (time limit in seconds for each
+request as a whole, from the TCP connect until the response has been read; default 15),
+`--insecure-no-name-check`, `--insecure-no-time-check`. See `--help`.
 
 ## Trust anchor files
 

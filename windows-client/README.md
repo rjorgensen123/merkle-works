@@ -106,7 +106,7 @@ Export a server's leaf certificate or verify an offline DER/PEM MTC file:
 | `--full-body` | Print the full HTTP response body without preview truncation |
 | `--dump-cert <path>` | Write the server's leaf certificate DER to `<path>` |
 | `--verify-cert <path>` | Offline verify or inspect a DER/PEM MTC file |
-| `--timeout <secs>` | Socket connect/read/write timeout (default: `10`) |
+| `--timeout <secs>` | Time limit for each request as a whole, from the TCP connect until the response has been read (default: `10`) |
 | `--insecure-skip-tls-sig` | Diagnostic flag to skip TLS `CertificateVerify` check |
 | `-V`, `--version` | Print client version and pinned draft revision |
 | `-h`, `--help` | Print usage summary |

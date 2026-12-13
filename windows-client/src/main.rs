@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -498,7 +498,7 @@ OPTIONS:
   --full-body                Print the entire HTTP response body without truncation
   --dump-cert <path>         Save the server's leaf certificate DER to <path>
   --verify-cert <path>       Offline verify/inspect a DER or PEM certificate file
-  --timeout <secs>           Socket timeout in seconds (default: 10)
+  --timeout <secs>           Time limit per request in seconds (default: 10)
   --insecure-skip-tls-sig    Skip TLS handshake CertificateVerify check (diagnostic only)
   -V, --version              Show client version
   -h, --help                 Show this help
@@ -919,7 +919,166 @@ fn decode_chunked_body(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, St
     Ok(out)
 }
 
-fn read_bounded(stream: &mut impl Read, max_bytes: usize) -> Result<Vec<u8>, String> {
+/// Time left from `now` until `deadline`; `None` once the deadline has been reached.
+fn time_remaining(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())
+}
+
+/// Whether an I/O error is a timeout: `WouldBlock` or `TimedOut`, depending on the platform
+/// and the call.
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// The time limit (`--timeout`) of one request as a whole: TCP connect, TLS handshake,
+/// sending the request and reading the response.
+#[derive(Clone, Copy)]
+struct RequestDeadline {
+    at: Instant,
+    limit: Duration,
+}
+
+impl RequestDeadline {
+    /// Starts the limit now; refuses a limit the clock cannot represent.
+    fn start(limit: Duration) -> Result<Self, String> {
+        let at = Instant::now().checked_add(limit).ok_or_else(|| {
+            format!(
+                "--timeout {} is too large to be used as a time limit",
+                limit.as_secs()
+            )
+        })?;
+        Ok(Self { at, limit })
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        time_remaining(self.at, Instant::now())
+    }
+
+    /// The error of a request that did not complete within the limit.
+    fn exceeded(&self) -> String {
+        format!(
+            "request did not complete within the time limit of {} s set by --timeout",
+            self.limit.as_secs()
+        )
+    }
+
+    /// The error of a failed socket read or write of this request: the time-limit error
+    /// when the call timed out, since the socket's timeout is set from the deadline;
+    /// otherwise `{what}: {e}`.
+    fn io_error(&self, what: &str, e: std::io::Error) -> String {
+        if is_timeout(&e) {
+            self.exceeded()
+        } else {
+            format!("{what}: {e}")
+        }
+    }
+
+    /// The error of a failed TCP connect of this request: the time-limit error when the
+    /// connect timed out and the deadline has passed; otherwise `{what}: {e}`.
+    fn connect_error(&self, what: &str, e: std::io::Error) -> String {
+        if is_timeout(&e) && self.remaining().is_none() {
+            self.exceeded()
+        } else {
+            format!("{what}: {e}")
+        }
+    }
+}
+
+/// A TCP stream whose reads and writes each wait at most until the request's deadline.
+struct DeadlineStream {
+    tcp: TcpStream,
+    deadline: RequestDeadline,
+}
+
+impl DeadlineStream {
+    /// The time left, or a `TimedOut` error once the deadline has been reached.
+    fn time_left(&self) -> std::io::Result<Duration> {
+        self.deadline.remaining().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "request time limit reached")
+        })
+    }
+}
+
+/// A failure to set the socket timeout before a read or write, carried inside the
+/// `io::Error` so that callers can tell it apart from other I/O errors.
+#[derive(Debug)]
+struct SocketTimeoutSetupError {
+    direction: &'static str,
+    source: std::io::Error,
+}
+
+impl std::fmt::Display for SocketTimeoutSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "setting the socket {} timeout failed: {}",
+            self.direction, self.source
+        )
+    }
+}
+
+impl std::error::Error for SocketTimeoutSetupError {}
+
+/// Whether an I/O error is a failure to set the socket timeout.
+fn is_socket_timeout_setup_failure(e: &std::io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.is::<SocketTimeoutSetupError>())
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.time_left()?;
+        self.tcp.set_read_timeout(Some(left)).map_err(|source| {
+            std::io::Error::other(SocketTimeoutSetupError {
+                direction: "read",
+                source,
+            })
+        })?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let left = self.time_left()?;
+        self.tcp.set_write_timeout(Some(left)).map_err(|source| {
+            std::io::Error::other(SocketTimeoutSetupError {
+                direction: "write",
+                source,
+            })
+        })?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// Connects the TCP stream of one request, with the time left of its deadline.
+fn connect_with_deadline(
+    sock_addr: std::net::SocketAddr,
+    deadline: RequestDeadline,
+    what: &str,
+) -> Result<DeadlineStream, String> {
+    // With no time left (`--timeout 0`) the zero duration goes to `connect_timeout`,
+    // which refuses it.
+    let connect_time = deadline.remaining().unwrap_or(Duration::ZERO);
+    let tcp = TcpStream::connect_timeout(&sock_addr, connect_time)
+        .map_err(|e| deadline.connect_error(what, e))?;
+    Ok(DeadlineStream { tcp, deadline })
+}
+
+fn read_bounded(
+    stream: &mut impl Read,
+    max_bytes: usize,
+    deadline: RequestDeadline,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -932,6 +1091,10 @@ fn read_bounded(stream: &mut impl Read, max_bytes: usize) -> Result<Vec<u8>, Str
                 out.extend_from_slice(&buf[..n]);
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() => break,
+            Err(e) if is_timeout(&e) => return Err(deadline.exceeded()),
+            Err(e) if is_socket_timeout_setup_failure(&e) => {
+                return Err(format!("TLS read failed: {e}"));
+            }
             Err(e) => {
                 if !out.is_empty() {
                     break;
@@ -974,10 +1137,12 @@ fn fetch_bootstrap_file(
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
 
-    let tcp = TcpStream::connect_timeout(&sock_addr, timeout)
-        .map_err(|e| format!("TCP connect failed while fetching {path}: {e}"))?;
-    tcp.set_read_timeout(Some(timeout)).ok();
-    tcp.set_write_timeout(Some(timeout)).ok();
+    let deadline = RequestDeadline::start(timeout)?;
+    let tcp = connect_with_deadline(
+        sock_addr,
+        deadline,
+        &format!("TCP connect failed while fetching {path}"),
+    )?;
 
     let conn = ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("TLS client init failed while fetching {path}: {e}"))?;
@@ -988,9 +1153,9 @@ fn fetch_bootstrap_file(
     );
     tls.write_all(req.as_bytes())
         .and_then(|_| tls.flush())
-        .map_err(|e| format!("HTTPS bootstrap request for {path} failed: {e}"))?;
+        .map_err(|e| deadline.io_error(&format!("HTTPS bootstrap request for {path} failed"), e))?;
 
-    let raw = read_bounded(&mut tls, MAX_BOOTSTRAP_BODY_BYTES + 8192)?;
+    let raw = read_bounded(&mut tls, MAX_BOOTSTRAP_BODY_BYTES + 8192, deadline)?;
     parse_http_200_body(&raw).map_err(|e| format!("bootstrap fetch {path} failed: {e}"))
 }
 
@@ -1292,10 +1457,12 @@ fn execute_https_get(
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
 
-    let tcp = TcpStream::connect_timeout(&sock_addr, timeout)
-        .map_err(|e| format!("TCP connect to {sock_addr} failed: {e}"))?;
-    tcp.set_read_timeout(Some(timeout)).ok();
-    tcp.set_write_timeout(Some(timeout)).ok();
+    let deadline = RequestDeadline::start(timeout)?;
+    let tcp = connect_with_deadline(
+        sock_addr,
+        deadline,
+        &format!("TCP connect to {sock_addr} failed"),
+    )?;
 
     let conn = ClientConnection::new(Arc::new(config), server_name)
         .map_err(|e| format!("TLS client init failed: {e}"))?;
@@ -1306,11 +1473,11 @@ fn execute_https_get(
     );
     tls.write_all(req.as_bytes())
         .and_then(|_| tls.flush())
-        .map_err(|e| format!("TLS handshake / HTTP write failed: {e}"))?;
+        .map_err(|e| deadline.io_error("TLS handshake / HTTP write failed", e))?;
 
     let proto = tls.conn.protocol_version();
     let cipher = tls.conn.negotiated_cipher_suite().map(|c| c.suite());
-    let response = read_bounded(&mut tls, MAX_HTTP_RESPONSE_BYTES)?;
+    let response = read_bounded(&mut tls, MAX_HTTP_RESPONSE_BYTES, deadline)?;
     Ok(HttpsGetResult {
         proto,
         cipher,
@@ -1718,5 +1885,195 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
         assert_eq!(anchors.cosigners[0].id.to_oid_dotted(), "32473.1");
         let cert = include_bytes!("../../test-pki/mtc.der");
         verify_standalone_mtc(cert, &anchors).expect("override anchors verify sample MTC");
+    }
+
+    #[test]
+    fn remaining_time_counts_down_to_none() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        assert_eq!(time_remaining(deadline, now), Some(Duration::from_secs(3)));
+        assert_eq!(
+            time_remaining(deadline, now + Duration::from_secs(1)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(time_remaining(deadline, deadline), None);
+        assert_eq!(
+            time_remaining(deadline, deadline + Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn connect_error_is_the_time_limit_error_only_for_a_timeout_after_the_deadline() {
+        let passed = RequestDeadline {
+            at: Instant::now(),
+            limit: Duration::from_secs(1),
+        };
+        let pending = RequestDeadline::start(Duration::from_secs(60)).expect("deadline");
+        let timed_out =
+            || std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out");
+        assert_eq!(
+            passed.connect_error("TCP connect to 127.0.0.1:9 failed", timed_out()),
+            "request did not complete within the time limit of 1 s set by --timeout"
+        );
+        assert_eq!(
+            pending.connect_error("TCP connect to 127.0.0.1:9 failed", timed_out()),
+            "TCP connect to 127.0.0.1:9 failed: connection timed out"
+        );
+        // The zero connect timeout of `--timeout 0`.
+        let zero_timeout = std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot set a 0 duration timeout",
+        );
+        assert_eq!(
+            passed.connect_error("TCP connect to 127.0.0.1:9 failed", zero_timeout),
+            "TCP connect to 127.0.0.1:9 failed: cannot set a 0 duration timeout"
+        );
+    }
+
+    #[test]
+    fn request_fails_when_its_time_limit_runs_out() {
+        // A listener that accepts the TCP connection and never sends anything.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let sock_addr = listener.local_addr().expect("listener address");
+        let silent_server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept the client");
+            let _ = peer.read_to_end(&mut Vec::new());
+        });
+        let provider = Arc::new(rustls_rustcrypto::provider());
+        let verifier = Arc::new(HybridCertVerifier {
+            anchors: None,
+            webpki: None,
+            inspect_only: true,
+            allow_bootstrap: false,
+            mtc_only: false,
+            insecure_skip_tls_sig: false,
+            algs: provider.signature_verification_algorithms,
+            report: Arc::new(Mutex::new(CertReport::default())),
+        });
+        let server_name = ServerName::IpAddress(sock_addr.ip().into());
+
+        let started = Instant::now();
+        let result = execute_https_get(
+            sock_addr,
+            server_name,
+            "127.0.0.1",
+            "/",
+            Duration::from_secs(1),
+            &provider,
+            verifier,
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            result.err().as_deref(),
+            Some("request did not complete within the time limit of 1 s set by --timeout")
+        );
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "failed after {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "failed after {elapsed:?}");
+        silent_server.join().expect("silent server thread");
+    }
+
+    #[test]
+    fn request_fails_when_a_slow_server_outlasts_its_time_limit() {
+        // A listener that discards what the client sends, then announces a 16384-byte
+        // handshake record and sends one zero byte of it every 200 ms, for at most 6 s.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+        let sock_addr = listener.local_addr().expect("listener address");
+        let slow_server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().expect("accept the client");
+            peer.set_read_timeout(Some(Duration::from_millis(100)))
+                .expect("server read timeout");
+            let mut discard = [0u8; 4096];
+            while matches!(peer.read(&mut discard), Ok(n) if n > 0) {}
+            let started = Instant::now();
+            let mut sent = peer.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+            while sent.is_ok() && started.elapsed() < Duration::from_secs(6) {
+                std::thread::sleep(Duration::from_millis(200));
+                sent = peer.write_all(&[0]);
+            }
+        });
+        let provider = Arc::new(rustls_rustcrypto::provider());
+        let verifier = Arc::new(HybridCertVerifier {
+            anchors: None,
+            webpki: None,
+            inspect_only: true,
+            allow_bootstrap: false,
+            mtc_only: false,
+            insecure_skip_tls_sig: false,
+            algs: provider.signature_verification_algorithms,
+            report: Arc::new(Mutex::new(CertReport::default())),
+        });
+        let server_name = ServerName::IpAddress(sock_addr.ip().into());
+
+        let started = Instant::now();
+        let result = execute_https_get(
+            sock_addr,
+            server_name,
+            "127.0.0.1",
+            "/",
+            Duration::from_secs(1),
+            &provider,
+            verifier,
+        );
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            result.err().as_deref(),
+            Some("request did not complete within the time limit of 1 s set by --timeout")
+        );
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "failed after {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "failed after {elapsed:?}");
+        slow_server.join().expect("slow server thread");
+    }
+
+    /// Yields `data` on the first read and fails the next read with `error`.
+    struct DataThenError {
+        data: Option<Vec<u8>>,
+        error: Option<std::io::Error>,
+    }
+
+    impl Read for DataThenError {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(data) = self.data.take() {
+                buf[..data.len()].copy_from_slice(&data);
+                return Ok(data.len());
+            }
+            Err(self.error.take().expect("one read after the data"))
+        }
+    }
+
+    #[test]
+    fn read_bounded_returns_a_socket_timeout_setup_failure_after_partial_data() {
+        let deadline = RequestDeadline::start(Duration::from_secs(10)).expect("deadline");
+        let setup_failure = std::io::Error::other(SocketTimeoutSetupError {
+            direction: "read",
+            source: std::io::Error::from(std::io::ErrorKind::InvalidInput),
+        });
+        let mut reader = DataThenError {
+            data: Some(b"HTTP/1.1".to_vec()),
+            error: Some(setup_failure),
+        };
+        let err = read_bounded(&mut reader, 1024, deadline).expect_err("setup failure");
+        assert!(
+            err.starts_with("TLS read failed: setting the socket read timeout failed: "),
+            "{err}"
+        );
+
+        // Any other read error after the first data still ends the response.
+        let mut reader = DataThenError {
+            data: Some(b"HTTP/1.1".to_vec()),
+            error: Some(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        };
+        assert_eq!(
+            read_bounded(&mut reader, 1024, deadline).expect("partial response"),
+            b"HTTP/1.1"
+        );
     }
 }

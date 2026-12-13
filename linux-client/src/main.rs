@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use merkle_works::{
     MAX_SUBTREE_INDEX, ParsedMtc, TrustAnchorId, TrustAnchors, TrustedCosigner, VerifiedMtc,
@@ -83,7 +83,7 @@ fn print_usage() {
          \x20 --sni NAME                SNI / Host header override\n\
          \x20 --path PATH               HTTP path (default /)\n\
          \x20 --anchors-dir DIR         load anchors.txt + cosigner-pub.der from DIR\n\
-         \x20 --timeout N               per-socket timeout in seconds (default 15)\n\
+         \x20 --timeout N               time limit per request in seconds (default 15)\n\
          \x20 --insecure-no-name-check  skip the CN vs SNI check (MTC modes)\n\
          \x20 --insecure-no-time-check  skip the validity-window check (MTC modes)\n\
          \x20 -h, --help                this text"
@@ -390,23 +390,122 @@ fn is_allowed_bootstrap_path(path: &str) -> bool {
 
 // ── HTTP over TLS ────────────────────────────────────────────────────────────
 
+/// Time left from `now` until `deadline`; `None` once the deadline has been reached.
+fn time_remaining(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|left| !left.is_zero())
+}
+
+/// The time limit (`--timeout`) of one request as a whole: TCP connect, TLS handshake,
+/// sending the request and reading the response.
+#[derive(Clone, Copy)]
+struct RequestDeadline {
+    at: Instant,
+    limit: Duration,
+}
+
+impl RequestDeadline {
+    /// Starts the limit now; refuses a limit the clock cannot represent.
+    fn start(limit: Duration) -> Result<Self, String> {
+        let at = Instant::now().checked_add(limit).ok_or_else(|| {
+            format!(
+                "--timeout {} is too large to be used as a time limit",
+                limit.as_secs()
+            )
+        })?;
+        Ok(Self { at, limit })
+    }
+
+    fn remaining(&self) -> Option<Duration> {
+        time_remaining(self.at, Instant::now())
+    }
+
+    /// The error of a request that did not complete within the limit.
+    fn exceeded(&self) -> String {
+        format!(
+            "request did not complete within the time limit of {} s set by --timeout",
+            self.limit.as_secs()
+        )
+    }
+
+    /// The error of a failed I/O call of this request: the time-limit error when the call
+    /// ran into the socket timeout set from the deadline (`WouldBlock` on Unix) or timed
+    /// out (`TimedOut`) after the deadline; otherwise `{what}: {e}`.
+    fn io_error(&self, what: &str, e: std::io::Error) -> String {
+        let limit_reached = match e.kind() {
+            std::io::ErrorKind::WouldBlock => true,
+            std::io::ErrorKind::TimedOut => self.remaining().is_none(),
+            _ => false,
+        };
+        if limit_reached {
+            self.exceeded()
+        } else {
+            format!("{what}: {e}")
+        }
+    }
+}
+
+/// A TCP stream whose reads and writes each wait at most until the request's deadline.
+struct DeadlineStream {
+    tcp: TcpStream,
+    deadline: RequestDeadline,
+}
+
+impl DeadlineStream {
+    /// The time left, or a `TimedOut` error once the deadline has been reached.
+    fn time_left(&self) -> std::io::Result<Duration> {
+        self.deadline.remaining().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "request time limit reached")
+        })
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.time_left()?;
+        self.tcp.set_read_timeout(Some(left)).map_err(|e| {
+            std::io::Error::other(format!("setting the socket read timeout failed: {e}"))
+        })?;
+        self.tcp.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let left = self.time_left()?;
+        self.tcp.set_write_timeout(Some(left)).map_err(|e| {
+            std::io::Error::other(format!("setting the socket write timeout failed: {e}"))
+        })?;
+        self.tcp.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+/// Connects for one request. The returned stream carries the request's time limit, which
+/// runs from the TCP connect until the response has been read.
 fn tls_connect(
     addr: &str,
     server_name: ServerName<'static>,
     timeout: Duration,
     config: Arc<ClientConfig>,
-) -> Result<StreamOwned<ClientConnection, TcpStream>, String> {
+) -> Result<StreamOwned<ClientConnection, DeadlineStream>, String> {
     let sock = addr
         .to_socket_addrs()
         .map_err(|e| format!("DNS resolve '{addr}': {e}"))?
         .next()
         .ok_or_else(|| format!("no address for '{addr}'"))?;
-    let tcp = TcpStream::connect_timeout(&sock, timeout)
-        .map_err(|e| format!("TCP connect {addr}: {e}"))?;
-    tcp.set_read_timeout(Some(timeout)).ok();
-    tcp.set_write_timeout(Some(timeout)).ok();
+    let deadline = RequestDeadline::start(timeout)?;
+    // With no time left (`--timeout 0`) the zero duration goes to `connect_timeout`,
+    // which refuses it.
+    let connect_time = deadline.remaining().unwrap_or(Duration::ZERO);
+    let tcp = TcpStream::connect_timeout(&sock, connect_time)
+        .map_err(|e| deadline.io_error(&format!("TCP connect {addr}"), e))?;
     let conn = ClientConnection::new(config, server_name).map_err(|e| format!("TLS init: {e}"))?;
-    Ok(StreamOwned::new(conn, tcp))
+    Ok(StreamOwned::new(conn, DeadlineStream { tcp, deadline }))
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -477,17 +576,18 @@ fn parse_http_response(raw: &[u8], max_bytes: usize) -> Result<(u16, Vec<u8>), S
 }
 
 fn http_get(
-    tls: &mut StreamOwned<ClientConnection, TcpStream>,
+    tls: &mut StreamOwned<ClientConnection, DeadlineStream>,
     host_header: &str,
     path: &str,
     max_bytes: usize,
 ) -> Result<(u16, Vec<u8>), String> {
+    let deadline = tls.sock.deadline;
     let req = format!(
         "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: mtc-linux-client/{VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
     tls.write_all(req.as_bytes())
         .and_then(|_| tls.flush())
-        .map_err(|e| format!("TLS write: {e}"))?;
+        .map_err(|e| deadline.io_error("TLS write", e))?;
     let mut raw = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -500,7 +600,7 @@ fn http_get(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(format!("TLS read: {e}")),
+            Err(e) => return Err(deadline.io_error("TLS read", e)),
         }
     }
     parse_http_response(&raw, max_bytes)
@@ -756,16 +856,17 @@ fn resolve_anchors(
     Ok((Some(a), "embedded test-pki/ copy".to_string()))
 }
 
-fn drive_handshake(tls: &mut StreamOwned<ClientConnection, TcpStream>) -> Result<(), String> {
+fn drive_handshake(tls: &mut StreamOwned<ClientConnection, DeadlineStream>) -> Result<(), String> {
+    let deadline = tls.sock.deadline;
     while tls.conn.is_handshaking() {
         tls.conn
             .complete_io(&mut tls.sock)
-            .map_err(|e| format!("TLS handshake: {e}"))?;
+            .map_err(|e| deadline.io_error("TLS handshake", e))?;
     }
     Ok(())
 }
 
-fn print_tls_info(tls: &StreamOwned<ClientConnection, TcpStream>) {
+fn print_tls_info(tls: &StreamOwned<ClientConnection, DeadlineStream>) {
     println!(
         "TLS                 : {:?} / {:?}",
         tls.conn.protocol_version(),
@@ -773,7 +874,7 @@ fn print_tls_info(tls: &StreamOwned<ClientConnection, TcpStream>) {
     );
 }
 
-fn print_chain(tls: &StreamOwned<ClientConnection, TcpStream>) {
+fn print_chain(tls: &StreamOwned<ClientConnection, DeadlineStream>) {
     if let Some(certs) = tls.conn.peer_certificates() {
         println!("Chain               : {} certificate(s)", certs.len());
         for (i, c) in certs.iter().enumerate() {
@@ -1094,5 +1195,137 @@ mod tests {
         val.extend_from_slice(&inner);
         let (nb, _) = parse_validity(&val).unwrap();
         assert_eq!(nb, 1893456000); // 2030-01-01
+    }
+
+    #[test]
+    fn remaining_time_counts_down_to_none() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        assert_eq!(time_remaining(deadline, now), Some(Duration::from_secs(3)));
+        assert_eq!(
+            time_remaining(deadline, now + Duration::from_secs(1)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(time_remaining(deadline, deadline), None);
+        assert_eq!(
+            time_remaining(deadline, deadline + Duration::from_secs(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn io_error_is_the_time_limit_error_only_for_a_timeout_after_the_deadline() {
+        let passed = RequestDeadline {
+            at: Instant::now(),
+            limit: Duration::from_secs(1),
+        };
+        let pending = RequestDeadline::start(Duration::from_secs(60)).unwrap();
+        let timed_out =
+            || std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out");
+        assert_eq!(
+            passed.io_error("TCP connect 127.0.0.1:9", timed_out()),
+            "request did not complete within the time limit of 1 s set by --timeout"
+        );
+        assert_eq!(
+            pending.io_error("TCP connect 127.0.0.1:9", timed_out()),
+            "TCP connect 127.0.0.1:9: connection timed out"
+        );
+        // The zero connect timeout of `--timeout 0`.
+        let zero_timeout = std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot set a 0 duration timeout",
+        );
+        assert_eq!(
+            passed.io_error("TCP connect 127.0.0.1:9", zero_timeout),
+            "TCP connect 127.0.0.1:9: cannot set a 0 duration timeout"
+        );
+    }
+
+    #[test]
+    fn request_fails_when_its_time_limit_runs_out() {
+        // A listener that accepts the TCP connection and never sends anything.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let silent_server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let _ = peer.read_to_end(&mut Vec::new());
+        });
+        let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify {
+                algs: provider().signature_verification_algorithms,
+            }))
+            .with_no_client_auth();
+        let server_name = server_name_of("127.0.0.1").unwrap();
+
+        let started = Instant::now();
+        let result = tls_connect(&addr, server_name, Duration::from_secs(1), Arc::new(config))
+            .and_then(|mut tls| {
+                drive_handshake(&mut tls)?;
+                http_get(&mut tls, "127.0.0.1", "/", MAX_BODY_BYTES)
+            });
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            result.unwrap_err(),
+            "request did not complete within the time limit of 1 s set by --timeout"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "failed after {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "failed after {elapsed:?}");
+        silent_server.join().unwrap();
+    }
+
+    #[test]
+    fn request_fails_when_a_slow_server_outlasts_its_time_limit() {
+        // A listener that discards what the client sends, then announces a 16384-byte
+        // handshake record and sends one zero byte of it every 200 ms, for at most 6 s.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let slow_server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            peer.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let mut discard = [0u8; 4096];
+            while matches!(peer.read(&mut discard), Ok(n) if n > 0) {}
+            let started = Instant::now();
+            let mut sent = peer.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+            while sent.is_ok() && started.elapsed() < Duration::from_secs(6) {
+                std::thread::sleep(Duration::from_millis(200));
+                sent = peer.write_all(&[0]);
+            }
+        });
+        let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerify {
+                algs: provider().signature_verification_algorithms,
+            }))
+            .with_no_client_auth();
+        let server_name = server_name_of("127.0.0.1").unwrap();
+
+        let started = Instant::now();
+        let result = tls_connect(&addr, server_name, Duration::from_secs(1), Arc::new(config))
+            .and_then(|mut tls| {
+                drive_handshake(&mut tls)?;
+                http_get(&mut tls, "127.0.0.1", "/", MAX_BODY_BYTES)
+            });
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            result.unwrap_err(),
+            "request did not complete within the time limit of 1 s set by --timeout"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "failed after {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "failed after {elapsed:?}");
+        slow_server.join().unwrap();
     }
 }

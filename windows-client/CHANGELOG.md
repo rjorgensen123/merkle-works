@@ -6,6 +6,16 @@ semantic version independently of the root library crate.
 
 ## [Unreleased]
 
+### Changed
+
+- `--timeout` is a time limit for each request as a whole (TCP connect, TLS handshake,
+  sending the request and reading the response) instead of a timeout per socket connect,
+  read and write, so a server that sends one byte just before each timeout can no longer
+  keep the client running until the response size limit. A request that runs past the
+  limit fails with an error naming `--timeout`, also when part of the response has
+  arrived. A failure to set the socket timeout is no longer ignored: the socket read or
+  write it was set for is not made, and fails with an error that says what failed.
+
 ## [0.4.0] — 2026-12-13
 
 ### Added
