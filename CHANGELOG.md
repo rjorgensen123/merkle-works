@@ -7,6 +7,11 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- `test-httpserver`: `rustls` and `tokio-rustls` are built without their `tls12` feature.
+  The demo server and client pin TLS 1.3, so TLS 1.2 support was never used.
+
 ### Notes
 
 - The package is published on crates.io as **mtc-works** (library name stays `merkle_works`);

@@ -14,6 +14,6 @@ mtc-works = { path = ".." }
 krypto = "=0.10.0-rc4"
 rustls-pki-types = "1.15.1"
 # TLS for the demo transport, same provider choice as nettls (aws-lc-rs; ring stays out).
-rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs", "std", "logging", "tls12"] }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs", "logging"] }
 tokio = { version = "1", features = ["net", "io-util", "rt-multi-thread", "macros"] }
