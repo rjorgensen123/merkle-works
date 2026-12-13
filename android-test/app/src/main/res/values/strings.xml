@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Author: Roger Jørgensen <rogerj@gmail.com> -->
+<!-- Co-Authored-By: Antigravity (agy) <antigravity@google.com> -->
+<resources>
+    <string name="app_name">MTC Test</string>
+</resources>

@@ -1,0 +1,90 @@
+# Gitea Actions: Rust.
+#
+# The default build: format, clippy, the tests, the doctests and the docs. It runs when the
+# code, the tests or the manifest change, and when a file a test reads changes: the changelog,
+# SECURITY.md, the third-party list, docs/API.md, docs/Usage.md, the README, whose code blocks
+# are doctests, and the workflows themselves.
+#
+# The same steps as .github/workflows/rust.yml, in the same rust:1-trixie container;
+# only the checkout differs.
+# PRECONDITION: a Gitea Actions runner must be registered.
+name: Rust
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "CHANGELOG.md"
+      - "SECURITY.md"
+      - "THIRD_PARTY_LICENSES.md"
+      - "docs/API.md"
+      - "docs/Usage.md"
+      - "README.md"
+      - ".github/workflows/**"
+      - ".gitea/workflows/**"
+  pull_request:
+    paths:
+      - "src/**"
+      - "tests/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "CHANGELOG.md"
+      - "SECURITY.md"
+      - "THIRD_PARTY_LICENSES.md"
+      - "docs/API.md"
+      - "docs/Usage.md"
+      - "README.md"
+      - ".github/workflows/**"
+      - ".gitea/workflows/**"
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: rust:1-trixie
+    steps:
+      # A plain git fetch with the job token: the checkout runs no third-party action.
+      - name: Checkout (no third-party action)
+        run: |
+          git config --global --add safe.directory '*'
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          AUTH=$(printf '%s' "x-access-token:${{ github.token }}" | base64 -w0)
+          git -c http.extraheader="Authorization: basic ${AUTH}" \
+              fetch -q --depth 1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+
+      # The Rust the crate asks for: `rust-version` in Cargo.toml, read, checked for
+      # its form, installed, and checked again once it is the default.
+      - name: Use the Rust the crate asks for
+        run: |
+          RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          echo "$RUST" | grep -Eqx '[0-9]+\.[0-9]+(\.[0-9]+)?'
+          rustup toolchain install "$RUST" --profile minimal --component clippy --component rustfmt
+          rustup default "$RUST"
+          case "$(rustc --version)" in
+            "rustc $RUST "*|"rustc $RUST."*) ;;
+            *) echo "the default is not Rust $RUST: $(rustc --version)"; exit 1 ;;
+          esac
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --all-targets
+
+      # `--all-targets` does not run doctests; the `compile_fail` blocks that pin the
+      # surface are doctests.
+      - name: Doctests
+        run: cargo test --locked --doc
+
+      - name: Docs
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features

@@ -1,0 +1,6 @@
+# Public trust anchors for the merkle-works demo PKI (test data only, no private keys).
+log_id = 81fd59640001  # dotted: 32473.100.0.1
+cosigner_id = 81fd5901  # dotted: 32473.1
+quorum = 1
+cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
+sample_certificate = mtc.der (standalone MTC, id-alg-mtcProof)

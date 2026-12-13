@@ -1,0 +1,29 @@
+# Author: Roger Jørgensen <rogerj@gmail.com>
+# Co-Authored-By: Antigravity (agy) <antigravity@google.com>
+
+[package]
+name = "mtc-android-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Roger Jørgensen <rogerj@gmail.com>"]
+repository = "https://github.com/rjorgensen123/merkle-works"
+description = "Pure-Rust JNI core for the Android Merkle Tree Certificate test app (draft-ietf-plants-merkle-tree-certs-09) in merkle-works."
+publish = false
+
+[lib]
+name = "mtc_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ml-dsa = { version = "0.1.3", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-pki-types = "1"
+rustls-rustcrypto = "0.0.2-alpha"
+sha2 = "0.10"
+signature = { version = "3.0.0", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

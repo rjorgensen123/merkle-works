@@ -1,0 +1,49 @@
+# cargo-deny — an audit of the dependency tree.
+# It runs in CI (`cargo deny check`): a vulnerable or wrongly licensed dependency
+# must break the build rather than be discovered later. The tree is checked with
+# every feature on.
+
+[graph]
+all-features = true
+
+[advisories]
+# The RustSec database: known vulnerabilities and maintenance advisories.
+yanked = "deny"
+# An unmaintained crate anywhere in the tree fails the check, not only a direct
+# dependency: cargo-deny's own default covers the direct ones alone.
+unmaintained = "all"
+# An advisory that a crate is unsound fails the check wherever the crate sits in the tree.
+unsound = "all"
+
+[licenses]
+# The crate is MIT OR Apache-2.0; the tree stays within the permissive norms.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+# A second version of a crate is reported.
+multiple-versions = "warn"
+# A wildcard version requirement (`*`) is refused: every dependency names its version.
+wildcards = "deny"
+# The provider fence: nettls deliberately picks the aws-lc-rs provider (post-quantum
+# hybrid key exchange), and this crate builds on nettls, so aws-lc-rs is the one provider
+# in the tree. ring must never arrive through the back door — two providers and rustls
+# fail-closes the first time a TLS config is built without an explicit provider. The `rsa`
+# crate is banned as well. This turns a regression into a build failure rather than a
+# second cryptographic backend in the tree.
+deny = [{ name = "ring" }, { name = "rsa" }]
+
+[sources]
+# crates.io and nothing else: a dependency from any other registry or from a git
+# repository fails the check.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

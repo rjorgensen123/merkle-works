@@ -1,0 +1,75 @@
+[package]
+name = "merkle-works"
+version = "0.1.0-rc2"
+edition = "2024"
+# The crate follows the newest stable Rust it is built with and asks for it, with edition
+# 2024. CI installs exactly the version named here.
+rust-version = "1.100.0"
+license = "MIT OR Apache-2.0"
+description = "Release candidate, not ready for production. The Rust building block for Merkle Tree Certificates (draft-ietf-plants-merkle-tree-certs-09): tree proofs, MTCProof and cosignatures for TLS, with the cryptographic primitives from krypto."
+# The public repository.
+repository = "https://github.com/rjorgensen123/merkle-works"
+documentation = "https://docs.rs/merkle-works"
+authors = ["Roger Jørgensen <rogerj@gmail.com>"]
+keywords = ["merkle", "mtc", "x509", "tls", "post-quantum"]
+categories = ["network-programming", "cryptography"]
+# What the published crate holds, named file by file, so a file committed for the repository
+# alone never ships: the code, the tests and the files they read, the contract and the
+# guide, and the licences.
+include = [
+    "src/**",
+    "tests/**",
+    "test-pki/**",
+    "docs/API.md",
+    "docs/Usage.md",
+    "README.md",
+    "CHANGELOG.md",
+    "SECURITY.md",
+    "THIRD_PARTY_LICENSES.md",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "Cargo.toml",
+    "Cargo.lock",
+]
+# The crate is published on crates.io, and only there: the list refuses any other
+# destination outright.
+publish = ["crates-io"]
+
+[dependencies]
+# Each dependency names, as its lowest version, the release Cargo.lock holds. Both are
+# pre-releases, and their next release may change the API this crate re-uses: `=` holds
+# each to exactly that release.
+#
+# krypto: the crate builds no cryptographic primitive of its own. Hashing, signatures,
+# AEAD, key agreement, encodings and random bytes all come from krypto, at the newest
+# release candidate on crates.io. It comes from crates.io, as published: no `path`, so
+# no build depends on a local checkout, and no `registry`, so the packaged crate names no
+# other source.
+krypto = "=0.10.0-rc4"
+# The DER type the X.509 certificates are handed over in, so a TLS stack (rustls via
+# nettls) can present them without re-encoding. Same pin nettls uses.
+rustls-pki-types = "1.15.1"
+# nettls consumes this crate for MTC — the dependency runs the other way, so the crate
+# itself does not depend on nettls. The pinned nettls = "=0.12.0-rc3" (newest release
+# candidate on crates.io) is a dev-dependency: the shipped demonstration tests use it for
+# TLS, and the test projects do too.
+
+[dev-dependencies]
+nettls = "=0.12.0-rc3"
+# Streaming SHA-256 for the accumulated test vectors of the pinned draft's Appendix C.
+# Already in Cargo.lock via krypto, so no new package enters the lock.
+sha2 = "=0.11.3"
+
+# docs.rs builds with every feature, and marks each feature-gated item with its feature
+# (`--cfg docsrs`). One target: the crate has no platform-specific API.
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+targets = ["x86_64-unknown-linux-gnu"]
+
+# Development and test builds only. Argon2id is slow on purpose, and built without
+# optimisation every key derivation takes seconds. krypto sets the same for its own
+# builds, but a profile applies only in the workspace root. A release build, and a build
+# of a crate that depends on merkle-works, is unaffected.
+[profile.dev.package.argon2]
+opt-level = 3
