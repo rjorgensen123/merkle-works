@@ -33,6 +33,15 @@ cargo run -- server   # terminal 1
 cargo run -- client   # terminal 2
 ```
 
+The server also publishes the public trust anchors, so clients (Android, Windows, Linux)
+can bootstrap without a local copy:
+
+```
+GET /test-pki/anchors.txt        # log ID, cosigner ID, quorum
+GET /test-pki/cosigner-pub.der    # cosigner ML-DSA-65 public key (SPKI)
+GET /test-pki/mtc.der             # sample standalone MTC
+```
+
 Expected client output:
 
 ```text
