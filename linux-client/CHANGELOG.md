@@ -40,8 +40,8 @@ independently of the root crate.
 - Text from the remote party is escaped before it is printed: the body preview and the
   `anchors.txt` line quoted in a `bad line` error. Every character outside printable
   ASCII becomes `\u{<hex>}` and the backslash becomes `\\`; the body preview keeps its
-  line feeds. Before, control characters and terminal escape sequences from the server
-  reached the terminal.
+  line breaks, LF or CRLF, as line feeds. Before, control characters and terminal escape
+  sequences from the server reached the terminal.
 
 ## [0.1.0] — 2026-12-13
 

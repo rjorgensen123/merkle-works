@@ -306,14 +306,16 @@ fn hex(bytes: &[u8]) -> String {
 /// Make text from the remote party safe to print. Every character outside printable ASCII
 /// (0x20-0x7E) becomes `\u{<hex>}` and the backslash becomes `\\`, so the text cannot carry
 /// control characters or terminal escapes. With `keep_line_feeds` a line feed stays a line
-/// feed.
+/// feed, and a carriage return followed by a line feed becomes a line feed.
 fn escape_remote_text(text: &str, keep_line_feeds: bool) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
         match c {
             '\\' => out.push_str("\\\\"),
             ' '..='~' => out.push(c),
             '\n' if keep_line_feeds => out.push(c),
+            '\r' if keep_line_feeds && chars.peek() == Some(&'\n') => {}
             _ => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
         }
     }
@@ -1479,6 +1481,9 @@ mod tests {
             escape_remote_text(text, false),
             "a\\u{1b}[31mb\\u{d}c\\u{9b}d\\\\e\\u{a}f"
         );
+        assert_eq!(escape_remote_text("a\r\nb", true), "a\nb");
+        assert_eq!(escape_remote_text("a\rb", true), "a\\u{d}b");
+        assert_eq!(escape_remote_text("a\r\nb", false), "a\\u{d}\\u{a}b");
         assert_eq!(
             parse_anchors_txt("\u{1b}[2J\n"),
             Err("bad line: '\\u{1b}[2J'".to_string())
