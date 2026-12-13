@@ -1,0 +1,72 @@
+# GitHub Actions: Dependencies.
+#
+# The dependency audit: RustSec advisories, the licence allowlist, the ring ban and
+# the source check, as deny.toml sets them, with every feature on. It runs when the
+# manifest, the lock file, deny.toml or this workflow change, and once a week, so an
+# advisory published against an unchanged lock file is reported.
+#
+# The same steps as .gitea/workflows/deny.yml, in the same rust:1-trixie container;
+# only the checkout differs, and the `permissions` block, which only GitHub has.
+name: Dependencies
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/deny.yml"
+      - ".gitea/workflows/deny.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "deny.toml"
+      - ".github/workflows/deny.yml"
+      - ".gitea/workflows/deny.yml"
+  schedule:
+    - cron: "17 5 * * 1"
+
+# Read the repository and nothing else.
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container:
+      image: rust:1-trixie
+    steps:
+      # Pinned to a commit, not a tag; the job token is not left in .git/config.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The Rust the crate asks for: `rust-version` in Cargo.toml, read, checked for
+      # its form, installed, and checked again once it is the default.
+      - name: Use the Rust the crate asks for
+        run: |
+          RUST=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          echo "$RUST" | grep -Eqx '[0-9]+\.[0-9]+(\.[0-9]+)?'
+          rustup toolchain install "$RUST" --profile minimal
+          rustup default "$RUST"
+          case "$(rustc --version)" in
+            "rustc $RUST "*|"rustc $RUST."*) ;;
+            *) echo "the default is not Rust $RUST: $(rustc --version)"; exit 1 ;;
+          esac
+
+      # The archive is checked against its SHA-256 before anything in it is run.
+      - name: Fetch cargo-deny
+        run: |
+          curl -sSfL -o /tmp/cd.tgz \
+            https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  /tmp/cd.tgz" | sha256sum -c -
+          tar -xzf /tmp/cd.tgz -C /tmp --strip-components=1
+          install /tmp/cargo-deny /usr/local/bin/
+          test "$(cargo deny --version)" = "cargo-deny 0.22.3"
+
+      - name: cargo deny check
+        run: cargo deny check

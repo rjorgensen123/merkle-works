@@ -1,0 +1,6 @@
+# WHERE a bare `cargo publish` in this repo sends the crate: crates.io.
+#
+# Cargo merges this with the user's own configuration, and the value here wins for
+# this directory tree only.
+[registry]
+default = "crates-io"

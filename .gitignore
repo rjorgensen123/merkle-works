@@ -1,0 +1,43 @@
+# ── Rust / Cargo ──
+/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock is committed deliberately: reproducible builds, and CI builds with --locked.
+
+# ── Coverage and profiling output ──
+*.profraw
+*.profdata
+/lcov.info
+/coverage/
+
+# ── Secrets ──
+# Private keys, certificates and captured sessions never belong in the repository.
+# Test material is constructed and committed explicitly, never captured from a live server.
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+id_ecdsa*
+
+# ── Editor / OS ──
+/.idea/
+/.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ── AI / agents ──
+# The agent setup is part of the repository: AGENTS.md, CLAUDE.md and the agent definitions in
+# .claude/agents/. Everything else under .claude/ is local to a machine.
+.claude/*
+!.claude/agents/
+GEMINI.md
+.agents/
+.agent/
+.cursor/
