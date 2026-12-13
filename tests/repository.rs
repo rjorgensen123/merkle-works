@@ -179,8 +179,8 @@ const WORKFLOWS: &[(&str, &[&str], &[&str])] = &[
             ".gitea/workflows/windows-client.yml",
         ],
         &[
-            "run: cd windows-client && cargo clippy --all-targets --locked",
-            "run: cd windows-client && cargo test --locked --all-targets",
+            "cd windows-client && cargo clippy --all-targets --locked",
+            "cd windows-client && cargo test --locked --all-targets",
         ],
     ),
     (
@@ -191,8 +191,8 @@ const WORKFLOWS: &[(&str, &[&str], &[&str])] = &[
             ".gitea/workflows/android-test.yml",
         ],
         &[
-            "run: cd android-test/rust-core && cargo clippy --all-targets --locked",
-            "run: cd android-test/rust-core && cargo test --locked --all-targets",
+            "cd android-test/rust-core && cargo clippy --all-targets --locked",
+            "cd android-test/rust-core && cargo test --locked --all-targets",
         ],
     ),
 ];
