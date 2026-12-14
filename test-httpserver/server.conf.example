@@ -1,0 +1,17 @@
+# The configuration of the test-httpserver demo server. Copy this file to server.conf in
+# this directory, or let ./demo-server.sh in the repository root do it.
+# The certificate settings are in the server's configuration file on purpose: the
+# certificate is issued for this server's own use.
+
+# The host name the demo certificate is issued for (its subject CN).
+hostname = mtc.test
+
+# The IP address the server binds to: 0.0.0.0, the default, means all IPv4 interfaces; an
+# IP address of this machine binds the server to that address only.
+address = 0.0.0.0
+
+# The TCP port the server listens on.
+port = 18443
+
+# For how many hours a newly issued certificate is valid.
+validity_hours = 24

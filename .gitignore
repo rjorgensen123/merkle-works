@@ -46,6 +46,8 @@ GEMINI.md
 test-httpserver/demo-pki.bin
 # its temporary file, left behind only if the process is killed while writing
 test-httpserver/.demo-pki.bin.*.tmp
+# the demo server's local configuration, made from test-httpserver/server.conf.example
+test-httpserver/server.conf
 
 # Build artifacts and release binaries never belong in git.
 *.apk

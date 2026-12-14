@@ -9,6 +9,13 @@ semantic versioning.
 
 ### Changed
 
+- `test-httpserver`: the demo server's settings are read from `test-httpserver/server.conf`
+  instead of constants in the source, so that changing them needs no change to the code:
+  `hostname` (was `SERVER_NAME`), `address` and `port` (was `BIND_ADDR`) and
+  `validity_hours` (was 24 hours in `mtc::issue`). The example file `server.conf.example`
+  is kept in git. The server stops when its certificate is for another name than the
+  configured one. The script `demo-server.sh` creates the file, issues the demo PKI when
+  needed and starts the server. Details are in `test-httpserver/README.md`.
 - `test-httpserver`: `rustls` and `tokio-rustls` are built without their `tls12` feature.
   The demo server and client pin TLS 1.3, so TLS 1.2 support was never used.
 - `test-httpserver`: a failed `accept` no longer stops the server. The error is logged and

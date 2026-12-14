@@ -1,6 +1,7 @@
 //! The minimal client: TLS (rustls) with a custom verifier that checks the server's
 //! certificate as a standalone MTC via merkle-works, then does one HTTPS GET.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -91,7 +92,21 @@ fn verify_handshake_sig(
     rustls::crypto::verify_tls13_signature(message, cert, dss, &algs)
 }
 
+/// The address the client connects to for the server's configured `address`: the loopback
+/// address of the same family when `address` is the unspecified one, else `address` itself.
+fn connect_address(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V4(v4) if v4.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) if v6.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        other => other,
+    }
+}
+
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // The name the client asks for (TLS server name and `host` header), and the address and
+    // port it connects to, come from the configuration.
+    let settings = mtc::load_config(&mtc::config_file())?;
+    let hostname = settings.hostname;
     // The client trusts what the server wrote to the demo PKI file (run the server first).
     let pki = mtc::load(&mtc::pki_file()).map_err(|e| {
         format!(
@@ -110,20 +125,15 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
 
-    let stream = TcpStream::connect(
-        crate::server::BIND_ADDR
-            .replace("0.0.0.0", "127.0.0.1")
-            .as_str(),
-    )
-    .await?;
-    let name = ServerName::try_from(pki.server_name)?.to_owned();
+    let server_addr = SocketAddr::new(connect_address(settings.address), settings.port);
+    let stream = TcpStream::connect(server_addr)
+        .await
+        .map_err(|e| format!("cannot connect to {server_addr}: {e}"))?;
+    let name = ServerName::try_from(hostname.as_str())?.to_owned();
     let mut tls = connector.connect(name, stream).await?;
     println!("TLS handshake done; server certificate is a verified MTC");
 
-    let request = format!(
-        "GET / HTTP/1.1\r\nhost: {}\r\nconnection: close\r\n\r\n",
-        pki.server_name
-    );
+    let request = format!("GET / HTTP/1.1\r\nhost: {hostname}\r\nconnection: close\r\n\r\n");
     tls.write_all(request.as_bytes()).await?;
     let mut response = Vec::new();
     tls.read_to_end(&mut response).await?;
@@ -137,4 +147,18 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn spki_point_of(cert: &CertificateDer<'_>) -> Option<Vec<u8>> {
     let parsed = merkle_works::parse_mtc(cert.as_ref()).ok()?;
     derx::spki_point(&parsed.spki_der)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect_address;
+
+    #[test]
+    fn unspecified_address_is_reached_on_loopback() {
+        let parse = |text: &str| text.parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(connect_address(parse("0.0.0.0")), parse("127.0.0.1"));
+        assert_eq!(connect_address(parse("::")), parse("::1"));
+        assert_eq!(connect_address(parse("192.0.2.1")), parse("192.0.2.1"));
+        assert_eq!(connect_address(parse("2001:db8::1")), parse("2001:db8::1"));
+    }
 }

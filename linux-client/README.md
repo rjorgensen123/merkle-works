@@ -23,7 +23,8 @@ It exists to prove the crate works for an external client on Linux.
 ```sh
 # 1. Our own files: demo anchors (embedded test-pki, --anchors-dir, or bootstrapped
 #    from the origin's allowlisted /test-pki/ paths), then a verified TLS connection.
-#    The demo certificate is issued for 'mtc.test':
+#    The demo certificate is issued for the host name in the server's server.conf,
+#    'mtc.test' in its example file:
 mtc-linux-client demo 127.0.0.1:18443 --sni mtc.test
 
 # 2. Any internet host: reads the presented certificate. If it is an MTC, shows the
@@ -54,5 +55,5 @@ is verified.
 ```sh
 cd linux-client
 cargo test --all-targets
-cargo run -- demo 127.0.0.1:18443 --sni mtc.test   # against test-httpserver's server
+cargo run -- demo 127.0.0.1:18443 --sni mtc.test   # against test-httpserver's server, example configuration
 ```

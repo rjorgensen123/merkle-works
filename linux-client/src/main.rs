@@ -74,7 +74,8 @@ fn print_usage() {
          \x20        bootstrapped from the origin's /test-pki/), then a verified TLS\n\
          \x20        connection checking the standalone MTC, the subject CN vs SNI, and\n\
          \x20        the validity window. Default target: 127.0.0.1:18443 (the demo server);\n\
-         \x20        the demo certificate is issued for 'mtc.test', so use --sni mtc.test.\n\
+         \x20        the demo certificate is issued for the host name in the server's\n\
+         \x20        server.conf ('mtc.test' in its example file); pass it with --sni.\n\
          \x20 mtc    any internet host (default port 443): reads the presented cert;\n\
          \x20        if it is an MTC, shows the proof and verifies cosignatures when the\n\
          \x20        origin publishes anchors; otherwise verifies it as x509 does,\n\
