@@ -21,6 +21,8 @@ Sets up and starts the test-httpserver demo HTTPS server:
 Every certificate is issued by the same demo CA, kept in test-httpserver/ca/; the
 first issue creates the CA. The script never deletes the CA.
 If issuing fails or is interrupted, server.conf is put back as it was before the run.
+The script builds with the default Rust toolchain when it is new enough for the code, and
+otherwise with the needed version when rustup has it installed.
 
   -h, --help   print this help and exit
 EOF
@@ -60,8 +62,42 @@ config_file=test-httpserver/server.conf
 example_file=test-httpserver/server.conf.example
 pki_file=test-httpserver/demo-pki.bin
 
+# Whether version $1 is version $2 or newer.
+version_at_least() {
+    [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2" ]
+}
+
+# The cargo to build with. test-httpserver/Cargo.toml names the Rust version the code needs
+# (rust-version). The default cargo is used when it is that version or newer. When it is
+# older and rustup has the needed version installed, that one is used. Otherwise the script
+# stops here, before anything is written, and says what is missing.
+required_rust=$(sed -n 's/^rust-version[[:space:]]*=[[:space:]]*"\([0-9.]*\)".*/\1/p' \
+    test-httpserver/Cargo.toml | head -n 1)
+default_rust=""
+if command -v cargo >/dev/null 2>&1; then
+    default_rust=$(cargo --version 2>/dev/null | sed -n 's/^cargo \([0-9.]*\).*/\1/p')
+fi
+cargo_command=(cargo)
+cargo_text=cargo
+if [ -n "$required_rust" ]; then
+    if [ -n "$default_rust" ] && version_at_least "$default_rust" "$required_rust"; then
+        :
+    elif command -v rustup >/dev/null 2>&1 &&
+        rustup run "$required_rust" cargo --version >/dev/null 2>&1; then
+        cargo_command=(rustup run "$required_rust" cargo)
+        cargo_text="cargo +$required_rust"
+        echo "building with Rust $required_rust: the default is ${default_rust:-not set}, and $required_rust or newer is needed"
+    elif [ -z "$default_rust" ]; then
+        echo "error: cargo was not found: Rust $required_rust or newer is needed to build the server" >&2
+        exit 1
+    else
+        echo "error: Rust $required_rust or newer is needed to build the server, and the installed one is $default_rust; with rustup, install it with: rustup toolchain install $required_rust" >&2
+        exit 1
+    fi
+fi
+
 run_command() {
-    cargo run --release --locked --manifest-path test-httpserver/Cargo.toml -- "$@"
+    "${cargo_command[@]}" run --release --locked --manifest-path test-httpserver/Cargo.toml -- "$@"
 }
 
 # The value of the first `<key> = ...` line in the configuration file, or nothing.
@@ -196,9 +232,9 @@ if [ -n "$address" ]; then
                     client_host=127.0.0.1
                 fi
                 echo "a client on this machine:"
-                echo "  cargo run --release --manifest-path linux-client/Cargo.toml -- demo $client_host:$port --sni $hostname"
+                echo "  $cargo_text run --release --manifest-path linux-client/Cargo.toml -- demo $client_host:$port --sni $hostname"
             fi
             ;;
     esac
 fi
-exec cargo run --release --locked --manifest-path test-httpserver/Cargo.toml -- server
+exec "${cargo_command[@]}" run --release --locked --manifest-path test-httpserver/Cargo.toml -- server

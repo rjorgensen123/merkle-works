@@ -12,6 +12,13 @@ semantic versioning.
 - The crate's keywords on crates.io are `mtc`, `merkle`, `certificate`, `x509` and
   `post-quantum`: `certificate` replaces `tls`. The category `authentication` joins
   `cryptography` and `network-programming`.
+- `demo-server.sh` chooses the Rust toolchain itself. It builds with the default `cargo`
+  when that is the version `test-httpserver/Cargo.toml` names as `rust-version` or newer,
+  and otherwise with that version when rustup has it installed; when neither holds it stops
+  before anything is written, with an error that names the version needed. The client line
+  it prints uses the same toolchain. Before, the script always ran the default `cargo`, so
+  on a machine whose default was older the build stopped unless the toolchain was chosen
+  by hand.
 
 ## [0.2.0-rc1] — 2026-12-14
 

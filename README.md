@@ -39,7 +39,8 @@ products.
 ## Try it
 
 You need a Linux machine for the server, with a Rust toolchain that meets `rust-version` in
-[`Cargo.toml`](Cargo.toml).
+[`Cargo.toml`](Cargo.toml). It does not have to be the default one: when the default is older
+and rustup has a new enough version installed, `./demo-server.sh` builds with that one.
 
 ### 1. Start the server
 
