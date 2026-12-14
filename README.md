@@ -1,41 +1,118 @@
-# merkle-works — the Rust building block for Merkle Tree Certificates
+# merkle-works — Merkle Tree Certificates in Rust
 
-A Rust library implementing Merkle Tree Certificates (MTC) — the post-quantum-friendly X.509
-form standardized as `draft-ietf-plants-merkle-tree-certs-09` (IETF PLANTS WG) — so a TLS
-stack such as `nettls` can serve and verify MTCs, and an application gets tree proofs,
-`MTCProof` and cosignatures from crates.io without further ado.
+## What this is
 
-- **Type:** Rust library
-- **Repository:** [github.com/rjorgensen123/merkle-works](https://github.com/rjorgensen123/merkle-works)
-- **License:** MIT or Apache-2.0, at your choice
-- **Implements:** `draft-ietf-plants-merkle-tree-certs-09` (pinned; see `spec/`) — the
-  Merkle tree over issuance-log entries, inclusion/consistency proofs, the `MTCProof` wire
-  format in the X.509 `signatureValue`, and cosignatures over `CosignedSubtree`
-- **Crypto:** built on `krypto` — SHA-256, ML-DSA signatures, randomness, encodings.
-  The crate implements no cryptographic primitive of its own
-- **Not included:** a TLS stack or HTTP server — `nettls` takes this crate in for MTC. The
-  shipped `tests/` (distributed with the crate) hold a demonstration — one simple server +
-  one minimal client, all Rust — that anyone can run with `cargo test`
-- **Safety:** `#![forbid(unsafe_code)]`
-- **Docs:** overview [`docs/Home.md`](docs/Home.md) · guide [`docs/Usage.md`](docs/Usage.md) ·
-  contract [`docs/API.md`](docs/API.md) · reviews [`docs/Reviews.md`](docs/Reviews.md) ·
-  design in [`spec/`](spec/) · building it [`DEVELOPMENT.md`](DEVELOPMENT.md)
-- **Changes:** [`CHANGELOG.md`](CHANGELOG.md)
+merkle-works is an MTC crate: a Rust implementation of Merkle Tree Certificates, the
+post-quantum-friendly form of X.509 certificate described in
+`draft-ietf-plants-merkle-tree-certs-09` (IETF PLANTS WG). It is published on crates.io as
+`mtc-works`; the library is imported as `merkle_works`.
 
-## References
+It is an experiment, and a test tool. Besides the crate, this repository holds what it takes to
+try MTC over a real TLS connection, on your own machines:
 
-Specification and ecosystem posts on Merkle Tree Certificates (MTC):
+- **the crate** (`src/`): the Merkle tree over the entries of an issuance log, inclusion and
+  consistency proofs (RFC 9162), the `MTCProof` carried in the certificate's `signatureValue`,
+  cosignatures (ML-DSA-65) over `CosignedSubtree`, trust anchor IDs, and building and verifying
+  standalone certificates;
+- **a demo server** ([`test-httpserver/`](test-httpserver/)): a small HTTPS server that presents
+  a Merkle Tree Certificate it issues itself, started with one script;
+- **three test clients** that connect to it and verify the certificate: for Linux
+  ([`linux-client/`](linux-client/)), Windows ([`windows-client/`](windows-client/)) and Android
+  ([`android-test/`](android-test/));
+- **a public demo PKI** ([`test-pki/`](test-pki/)): the trust anchors and a sample certificate.
 
-- [draft-ietf-plants-merkle-tree-certs](https://datatracker.ietf.org/doc/draft-ietf-plants-merkle-tree-certs/) — the IETF PLANTS WG draft this crate pins (`draft-...-09`)
-- Cloudflare: [introducing Merkle Tree Certificates](https://blog.cloudflare.com/bootstrap-mtc/) · [Building a post-quantum CA with MTCs](https://blog.cloudflare.com/pq-ca-with-mtcs/)
-- Google/Chrome: [Cultivating a robust and efficient quantum-safe HTTPS](https://blog.google/security/cultivating-a-robust-and-efficient-quantum-safe-https/) · [Keeping HTTPS connections safe in Chrome](https://blog.google/security/keeping-https-connections-safe-in-chrome/) · [Chrome Quantum-resistant Root Program](https://googlechrome.github.io/chromerootprogram/)
-- Mozilla/Firefox: [Accelerating Mozilla's post-quantum cryptography transition](https://blog.mozilla.org/en/mozilla/post-quantum-transition/)
-- Let's Encrypt: [A Post-Quantum Future for Let's Encrypt](https://letsencrypt.org/2026/06/03/pq-certs.html)
-- Apple: [Root Certificate Program](https://www.apple.com/certificateauthority/ca_program.html)
+The crate implements no cryptographic primitive of its own: hashing, ML-DSA signatures,
+randomness and encodings come from `krypto`, and merkle-works is best seen as a sibling of it.
+`nettls` is the yardstick the crate is shaped against: it is built so that a TLS stack such as
+`nettls` can take it in to handle MTC. The crate itself is not a TLS stack and not an HTTP
+server, and it has no `unsafe` code (`#![forbid(unsafe_code)]`).
 
 ## Status
 
 **0.1.4-rc1 is the current release candidate, not a production release.** This is experimental code — the API and the wire format follow a draft that is still moving.
+
+The draft is pinned to revision -09 (see [`spec/`](spec/)); the crate follows one revision at a
+time. The demo server and the three clients are test tools for trying the crate out, not
+products.
+
+## Try it
+
+You need a Linux machine for the server, with a Rust toolchain that meets `rust-version` in
+[`Cargo.toml`](Cargo.toml).
+
+### 1. Start the server
+
+```sh
+./demo-server.sh
+```
+
+The first run creates `test-httpserver/server.conf` from the example file next to it, issues
+the demo keys and certificate, and starts the server. Later runs only start the server. With
+the example settings the server listens on all IPv4 interfaces on port 18443 and presents a
+certificate for the host name `mtc.test`, valid for 24 hours.
+
+To use your own host name:
+
+```sh
+./demo-server.sh demo.example.com
+```
+
+The settings are in `test-httpserver/server.conf`, not in the code:
+
+| Key | What it sets | In the example file |
+|---|---|---|
+| `hostname` | the host name the certificate is issued for | `mtc.test` |
+| `address` | the IP address the server binds to | `0.0.0.0` (all IPv4 interfaces) |
+| `port` | the port the server listens on | `18443` |
+| `validity_hours` | how long a newly issued certificate is valid | `24` |
+
+The certificate settings are in the server's configuration file on purpose: the certificate is
+issued for this server's own use. A changed `hostname` or `validity_hours` takes effect when a
+new certificate is issued: delete `test-httpserver/demo-pki.bin` and run the script again. Do
+the same when the certificate has run out. Issuing also rewrites the public files in
+`test-pki/`, which the server publishes under `/test-pki/`.
+[`test-httpserver/README.md`](test-httpserver/README.md) has the details.
+
+### 2. Run a client
+
+Point the client at the server's IP address and give it the certificate's host name, so no
+DNS entry is needed. The examples use the example settings and a server at `192.0.2.10`; on the
+server's own machine use `127.0.0.1`.
+
+**Linux** ([`linux-client/`](linux-client/README.md)):
+
+```sh
+cargo run --release --manifest-path linux-client/Cargo.toml -- demo 192.0.2.10:18443 --sni mtc.test
+```
+
+**Windows** ([`windows-client/`](windows-client/README.md)):
+
+```powershell
+cargo run --release --manifest-path windows-client/Cargo.toml -- https://192.0.2.10:18443 --sni mtc.test
+```
+
+**Android** ([`android-test/`](android-test/README.md)): build and install the app as its README
+describes, enter `https://192.0.2.10:18443/` as the URL and, under "Avansert", `mtc.test` as the
+SNI / Host override, and fetch.
+
+Each client checks the Merkle Tree Certificate (the inclusion proof and the cosignatures), that
+the certificate is for the name you gave, and that it is within its validity time, and then
+fetches one page. The clients get the server's public trust anchors from the server itself,
+under `/test-pki/`. That is a convenience of the demo, so a test needs no set-up on the client;
+it is not how a relying party gets its trust anchors.
+
+### 3. Run the crate's own tests
+
+```sh
+cargo test --all-targets
+cargo test --doc
+```
+
+`cargo test --test loopback` runs a TLS server on loopback that presents a standalone MTC built
+with this crate, and a client that verifies it with
+[`verify_standalone_mtc`](docs/API.md) before it trusts the connection.
+`cargo test --test testpki` verifies the sample MTC in [`test-pki/`](test-pki/) against the
+public trust anchors next to it. [`DEVELOPMENT.md`](DEVELOPMENT.md) lists every gate.
 
 ## Getting started
 
@@ -51,29 +128,25 @@ assert!(!merkle_works::VERSION.is_empty());
 The walkthrough is [`docs/Usage.md`](docs/Usage.md); the complete contract — every type,
 every error, every guarantee — is [`docs/API.md`](docs/API.md).
 
-## Test
+## Where things are
 
-```sh
-cargo test --all-targets
-cargo test --doc
-```
+- **Docs:** overview [`docs/Home.md`](docs/Home.md) · guide [`docs/Usage.md`](docs/Usage.md) ·
+  contract [`docs/API.md`](docs/API.md) · reviews [`docs/Reviews.md`](docs/Reviews.md)
+- **Design:** [`spec/`](spec/) · **Building it:** [`DEVELOPMENT.md`](DEVELOPMENT.md) ·
+  **Changes:** [`CHANGELOG.md`](CHANGELOG.md)
+- **Repository:** [github.com/rjorgensen123/merkle-works](https://github.com/rjorgensen123/merkle-works)
+- **License:** MIT or Apache-2.0, at your choice
 
-`cargo test --test loopback` runs the demonstration: a real TLS server on loopback presenting
-a standalone MTC built with this crate, and a real client verifying it with
-[`verify_standalone_mtc`](docs/API.md) before trusting the connection.
-`cargo test --test testpki` verifies the shipped sample MTC in [`test-pki/`](test-pki/) against
-the shipped public trust anchors — the same data external test clients fetch from this
-repository.
+## References
 
-[`test-httpserver/`](test-httpserver/) holds the live demo — a tiny HTTPS server presenting a
-standalone MTC plus a minimal verifying client. From the repository root:
+Specification and ecosystem posts on Merkle Tree Certificates (MTC):
 
-```sh
-cargo run --release --manifest-path test-httpserver/Cargo.toml -- server   # terminal 1
-cargo run --release --manifest-path test-httpserver/Cargo.toml -- client   # terminal 2
-```
-
-[`DEVELOPMENT.md`](DEVELOPMENT.md) lists every gate.
+- [draft-ietf-plants-merkle-tree-certs](https://datatracker.ietf.org/doc/draft-ietf-plants-merkle-tree-certs/) — the IETF PLANTS WG draft this crate pins (`draft-...-09`)
+- Cloudflare: [introducing Merkle Tree Certificates](https://blog.cloudflare.com/bootstrap-mtc/) · [Building a post-quantum CA with MTCs](https://blog.cloudflare.com/pq-ca-with-mtcs/)
+- Google/Chrome: [Cultivating a robust and efficient quantum-safe HTTPS](https://blog.google/security/cultivating-a-robust-and-efficient-quantum-safe-https/) · [Keeping HTTPS connections safe in Chrome](https://blog.google/security/keeping-https-connections-safe-in-chrome/) · [Chrome Quantum-resistant Root Program](https://googlechrome.github.io/chromerootprogram/)
+- Mozilla/Firefox: [Accelerating Mozilla's post-quantum cryptography transition](https://blog.mozilla.org/en/mozilla/post-quantum-transition/)
+- Let's Encrypt: [A Post-Quantum Future for Let's Encrypt](https://letsencrypt.org/2026/06/03/pq-certs.html)
+- Apple: [Root Certificate Program](https://www.apple.com/certificateauthority/ca_program.html)
 
 ## Reviews
 
@@ -87,7 +160,11 @@ Independent reviews, and what came of their findings, are recorded in
 Design, architecture and structure; the decisions about what the crate does and deliberately
 does not do.
 
-The code and documentation are written by Mistral Vibe and Antigravity (agy), AIs, guided by Roger Jørgensen.
+The code and documentation are written by AIs, guided by Roger Jørgensen:
+
+- Mistral Vibe
+- Antigravity (agy)
+- Claude
 
 ## License
 
