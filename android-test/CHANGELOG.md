@@ -85,7 +85,9 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
   to the scheme (for ECDSA, both curves), and accepted RSA PKCS#1 signatures in TLS 1.3,
   which TLS 1.3 does not allow. An ML-DSA-65 signature (scheme `0x0905`), which the
   provider does not cover, is accepted only in TLS 1.3 and only when the
-  `SubjectPublicKeyInfo` algorithm is ML-DSA-65.
+  `SubjectPublicKeyInfo` algorithm is ML-DSA-65. The scheme is also recognised as rustls decodes it from the handshake
+  (`0x0905`): before, the Rust core compared it with a value that a decoded scheme never
+  equalled, so an ML-DSA-65 handshake signature was always rejected.
 
 ## [0.2.1] — 2026-12-13
 
