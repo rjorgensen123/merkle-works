@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Detect whether the sibling `../test-pki/` public demo anchors exist at build time so the
-//! binary can embed a fallback copy when built inside a repository checkout that carries them.
+//! binary can carry them as its built-in trust anchors when built inside a repository
+//! checkout that has them.
 
 use std::path::Path;
 

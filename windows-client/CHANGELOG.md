@@ -8,6 +8,24 @@ semantic version independently of the root library crate.
 
 ### Changed
 
+- The client no longer fetches trust anchors from the server it verifies. A connection uses
+  `--log-id` together with `--cosigner`, then `--anchors-dir`, otherwise the anchors built
+  into the binary from the `test-pki/` of the checkout it was built in, with `--log-id`,
+  `--cosigner` and `--quorum` replacing the matching field of the anchors from
+  `--anchors-dir` or the built-in ones, and the `Trust Policy` line names them. A binary
+  built without `test-pki/` has no built-in anchors: given no anchor option, it verifies an
+  X.509 host as before and refuses a Merkle Tree Certificate with an error that says so and
+  how to configure anchors. `--bootstrap-test-pki` is retired: given, the client exits with
+  an error that says trust anchors are configured and not fetched from a server, and how to
+  configure them. A relying party is configured with its trust anchors
+  (draft-ietf-plants-merkle-tree-certs-09 §7.1); anchors fetched from the server being
+  verified let that server choose what its own
+  certificate is checked against. Before, when no anchors were configured and the server
+  presented a Merkle Tree Certificate with a cosigner under `32473.*` (with
+  `--bootstrap-test-pki`, any cosigner), the client fetched `/test-pki/anchors.txt` and
+  `/test-pki/cosigner-pub.der` from that server over a TLS connection that did not verify
+  its certificate, verified the certificate against them on a new connection, and reported
+  `demo TOFU bootstrap`; the built-in anchors were used only by `--verify-cert`.
 - `--timeout` is a time limit for each request as a whole (TCP connect, TLS handshake,
   sending the request and reading the response) instead of a timeout per socket connect,
   read and write, so a server that sends one byte just before each timeout can no longer
@@ -24,9 +42,7 @@ semantic version independently of the root library crate.
   prints nothing of the response, so a response cut short by a party in the path is no
   longer printed with exit code 0. A read error after the first data, other than the
   connection ending without `close_notify`, is an error instead of the end of the
-  response. The `/test-pki/` bootstrap fetch likewise refuses a body with neither
-  `Content-Length` nor chunked transfer coding whose connection ended without
-  `close_notify`.
+  response.
 - A Merkle Tree Certificate that verifies against the trust anchors is also checked
   against the connection: its subject commonName must equal the server name (without
   regard to ASCII case) and the current time must lie between `notBefore` and `notAfter`,
@@ -62,32 +78,33 @@ semantic version independently of the root library crate.
 
 ### Fixed
 
-- Hex values (`--log-id`, `--cosigner`, key files and `anchors.txt`, also one fetched by
-  the `/test-pki/` bootstrap) are accepted only when they consist of ASCII hex digits,
-  after whitespace, `:` and a leading `0x` are removed. Text with a character outside
-  ASCII, such as `log_id = aé1`, made the client panic and end; it is now handled as
-  invalid hex, as other text that is not hex already was.
+- Hex values (`--log-id`, `--cosigner`, key files and `anchors.txt`) are accepted only
+  when they consist of ASCII hex digits, after whitespace, `:` and a leading `0x` are
+  removed. Text with a character outside ASCII, such as `log_id = aé1`, made the client
+  panic and end; it is now handled as invalid hex, as other text that is not hex already
+  was.
 - Text from the remote party is escaped before it is printed: the HTTP response, the
   issuer, subject and validity of the certificate, the WebPKI verification error in the
   certificate report, the error of a failed TLS handshake or TLS read, and the error
-  texts that quote the HTTP status line, the `Content-Length` value, a chunk size or a
-  value from `anchors.txt`. Every character outside printable ASCII becomes `\u{<hex>}`
-  and a backslash becomes `\\`; a line break in the response, LF or CRLF, is printed as a
-  line feed. Before, a server could send control characters and terminal escape sequences
-  straight to the terminal.
+  texts that quote the `Content-Length` value or a chunk size; so are the error texts that
+  quote a value from `anchors.txt`. Every character outside printable ASCII becomes
+  `\u{<hex>}` and a backslash becomes `\\`; a line break in the response, LF or CRLF, is
+  printed as a line feed. Before, a server could send control characters and terminal
+  escape sequences straight to the terminal.
 - The TLS handshake signature of a certificate that the WebPKI verifier does not check (a
-  Merkle Tree Certificate, and any certificate on the `/test-pki/` bootstrap fetch) is
-  checked by rustls's `verify_tls13_signature` and `verify_tls12_signature` with the key
-  and the algorithm of the certificate's `SubjectPublicKeyInfo`, so a signature is
-  accepted only from the kind of key the certificate names and only in a scheme the TLS
-  version allows; a failed check gives the rustls error. Before, the client dropped the
-  algorithm of the `SubjectPublicKeyInfo`, tried the key bytes with every algorithm the
-  crypto provider maps to the scheme (for ECDSA, both curves), and accepted RSA PKCS#1
-  signatures in TLS 1.3, which TLS 1.3 does not allow. An ML-DSA-65 signature (scheme
-  `0x0905`), which the provider does not cover, is accepted only in TLS 1.3 and only when
-  the `SubjectPublicKeyInfo` algorithm is ML-DSA-65. The scheme is also recognised as rustls decodes it from the handshake
-  (`0x0905`): before, the client compared it with a value that a decoded scheme never equalled,
-  so an ML-DSA-65 handshake signature was always rejected.
+  Merkle Tree Certificate) is checked by rustls's `verify_tls13_signature` and
+  `verify_tls12_signature` with the key and the algorithm of the certificate's
+  `SubjectPublicKeyInfo`, so a signature is accepted only from the kind of key the
+  certificate names and only in a scheme the TLS version allows; a failed check gives the
+  rustls error. Before, the client dropped the algorithm of the `SubjectPublicKeyInfo`,
+  tried the key bytes with every algorithm the crypto provider maps to the scheme (for
+  ECDSA, both curves), and accepted RSA PKCS#1 signatures in TLS 1.3, which TLS 1.3 does
+  not allow. An ML-DSA-65 signature (scheme `0x0905`) is verified by the client's own code
+  with the `ml-dsa` crate, and every other scheme by rustls; it is accepted only in TLS 1.3
+  and only when the `SubjectPublicKeyInfo` algorithm is ML-DSA-65. The scheme is also
+  recognised as rustls decodes it from the handshake (`0x0905`): before, the client
+  compared it with a value that a decoded scheme never equalled, so an ML-DSA-65 handshake
+  signature was always rejected.
 
 ## [0.4.0] — 2026-12-13
 

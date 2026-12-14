@@ -70,7 +70,9 @@ The certificate settings are in the server's configuration file on purpose: the 
 issued for this server's own use. A changed `hostname` or `validity_hours` takes effect when a
 new certificate is issued: delete `test-httpserver/demo-pki.bin` and run the script again. Do
 the same when the certificate has run out. Issuing also rewrites the public files in
-`test-pki/`, which the server publishes under `/test-pki/`.
+`test-pki/`, which the server publishes under `/test-pki/`. The demo CA's key and log are
+kept in `test-httpserver/ca/`, outside git; the first `issue` creates them. Every
+certificate comes from that CA, so the trust anchors in `test-pki/` stay the same.
 [`test-httpserver/README.md`](test-httpserver/README.md) has the details.
 
 ### 2. Run a client
@@ -97,9 +99,9 @@ SNI / Host override, and fetch.
 
 Each client checks the Merkle Tree Certificate (the inclusion proof and the cosignatures), that
 the certificate is for the name you gave, and that it is within its validity time, and then
-fetches one page. The clients get the server's public trust anchors from the server itself,
-under `/test-pki/`. That is a convenience of the demo, so a test needs no set-up on the client;
-it is not how a relying party gets its trust anchors.
+fetches one page. The clients carry the demo trust anchors, built into them from `test-pki/`,
+and `./demo-server.sh` issues from the demo CA whose anchors those are, so clients built from
+the same checkout as the server, after the script's first run, verify the server.
 
 ### Or build the binaries once and run them directly
 

@@ -8,6 +8,15 @@ independently of the root crate.
 
 ### Changed
 
+- The client no longer fetches trust anchors from the server it verifies. `demo` and `mtc`
+  use the anchors in `--anchors-dir`, otherwise those built into the binary from the
+  `test-pki/` of the checkout it was built in, and the `Trust anchors` line names which. A
+  relying party is configured with its trust anchors (draft-ietf-plants-merkle-tree-certs-09
+  §7.1); anchors fetched from the server being verified let that server choose what its own
+  certificate is checked against. Before, without `--anchors-dir`, both modes fetched
+  `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` from the server over a TLS
+  connection whose certificate was not verified, used them when both fetches succeeded,
+  and used the built-in anchors otherwise.
 - `--timeout` is a time limit for each request as a whole (TCP connect, TLS handshake,
   sending the request and reading the response) instead of a timeout per socket connect,
   read and write, so a server that sends one byte just before each timeout can no longer
@@ -37,18 +46,17 @@ independently of the root crate.
   it cannot parse. Before, a time field holding a multi-byte character made the client
   panic on a slice inside a character, before any signature was checked, and bytes after
   the `Z` were ignored.
-- Text from the remote party is escaped before it is printed: the body preview and the
-  `anchors.txt` line quoted in a `bad line` error. Every character outside printable
+- Text from the remote party, the body preview, is escaped before it is printed, and so is
+  the `anchors.txt` line quoted in a `bad line` error. Every character outside printable
   ASCII becomes `\u{<hex>}` and the backslash becomes `\\`; the body preview keeps its
   line breaks, LF or CRLF, as line feeds. Before, control characters and terminal escape
   sequences from the server reached the terminal.
 - A response with neither `Content-Length` nor chunked transfer coding is complete only
   when the connection ended with a TLS `close_notify`; when it ended without one, the
   fetch fails with `incomplete HTTP response: it has neither Content-Length nor chunked
-  transfer coding, and the connection ended without a TLS close_notify`, for the main
-  fetch and the bootstrap fetch alike. Before, a connection that ended without
-  `close_notify` was taken as the end of the response, so a response cut short was
-  accepted as whole.
+  transfer coding, and the connection ended without a TLS close_notify`. Before, a
+  connection that ended without `close_notify` was taken as the end of the response, so a
+  response cut short was accepted as whole.
 - The error text of a failed TLS handshake, write or read is escaped like other text from
   the remote party before it is printed, since a rustls error can quote names from the
   peer's certificate. The `hostname mismatch` error quotes the certificate CN as `'<cn>'`,

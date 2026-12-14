@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Standalone pure-Rust Windows test client for Merkle Tree Certificates
 //! (`draft-ietf-plants-merkle-tree-certs-09`), part of `merkle-works`. Uses `sha2`,
-//! `ml-dsa`, `rustls`, and `rustls-rustcrypto` instead of `krypto` and `nettls`.
+//! `ml-dsa`, `rustls`, and `rustls-rustcrypto`.
 
 mod mtc;
 
@@ -40,16 +40,18 @@ const ID_ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
 /// Version of this standalone Windows client, from `windows-client/Cargo.toml`.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The only two paths permitted when bootstrapping public trust anchors from a server over HTTPS.
-const BOOTSTRAP_ANCHORS_PATH: &str = "/test-pki/anchors.txt";
-const BOOTSTRAP_COSIGNER_PUB_PATH: &str = "/test-pki/cosigner-pub.der";
-const MAX_BOOTSTRAP_BODY_BYTES: usize = 16 * 1024;
+/// The error of the retired option `--bootstrap-test-pki`.
+const BOOTSTRAP_TEST_PKI_RETIRED: &str = "--bootstrap-test-pki is retired: trust anchors are configured, not fetched from a server. Use the anchors built into this binary from test-pki/ (give no anchor option), or --anchors-dir <dir> with a copy of test-pki/";
+/// The error for a Merkle Tree Certificate on a connection without trust anchors, which a
+/// binary built without `test-pki/` has when no anchor option is given.
+const NO_TRUST_ANCHORS_FOR_MTC: &str = "MTC refused: no trust anchors are configured, and this binary has no built-in trust anchors; configure them with --anchors-dir <dir> and a copy of test-pki/, or with --log-id and --cosigner";
 const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const BODY_PREVIEW_BYTES: usize = 2048;
 const MLDSA65_PUBKEY_LEN: usize = 1952;
 
-/// Embedded fallback copy of the repository's public `test-pki/` anchors and cosigner key,
-/// used only for offline `--verify-cert` when no local `test-pki/` directory is found.
+/// Copy of the repository's public `test-pki/` anchors and cosigner key built into the
+/// binary: the trust anchors of a connection when no anchor option is given, and of
+/// offline `--verify-cert` when no local `test-pki/` directory is found.
 #[cfg(has_embedded_test_pki)]
 const EMBEDDED_ANCHORS_TXT: &str = include_str!("../../test-pki/anchors.txt");
 #[cfg(has_embedded_test_pki)]
@@ -63,7 +65,6 @@ struct Args {
     log_id: Option<String>,
     cosigners: Vec<(String, String)>,
     quorum: Option<usize>,
-    bootstrap_test_pki: bool,
     mtc_only: bool,
     inspect: bool,
     full_body: bool,
@@ -101,7 +102,6 @@ struct CertReport {
     inspected: Option<InspectedMtc>,
     verified: Option<VerifiedMtc>,
     mtc_error: Option<MtcError>,
-    needs_demo_bootstrap: bool,
     tls_sig_scheme: Option<SignatureScheme>,
     tls_sig_verified: bool,
 }
@@ -110,7 +110,6 @@ struct HybridCertVerifier {
     anchors: Option<TrustAnchors>,
     webpki: Option<Arc<WebPkiServerVerifier>>,
     inspect_only: bool,
-    allow_bootstrap: bool,
     mtc_only: bool,
     insecure_skip_tls_sig: bool,
     algs: WebPkiSupportedAlgorithms,
@@ -126,11 +125,6 @@ impl std::fmt::Debug for HybridCertVerifier {
             .field("mtc_only", &self.mtc_only)
             .finish()
     }
-}
-
-fn is_demo_pen_id(id: &TrustAnchorId) -> bool {
-    let dotted = id.to_oid_dotted();
-    dotted == "32473" || dotted.starts_with("32473.")
 }
 
 impl ServerCertVerifier for HybridCertVerifier {
@@ -217,27 +211,12 @@ impl ServerCertVerifier for HybridCertVerifier {
         } else {
             match inspect_mtc(end_entity.as_ref()) {
                 Ok(insp) => {
-                    let has_demo_cosigner = insp
-                        .parsed
-                        .proof
-                        .signatures
-                        .iter()
-                        .any(|s| is_demo_pen_id(&s.cosigner_id));
                     rep.inspected = Some(insp);
                     if self.inspect_only {
                         Ok(ServerCertVerified::assertion())
-                    } else if self.allow_bootstrap || has_demo_cosigner {
-                        rep.needs_demo_bootstrap = true;
-                        Err(TlsError::General(
-                            "MTC detected with unconfigured demo cosigner; bootstrapping trust anchors"
-                                .into(),
-                        ))
                     } else {
                         rep.mtc_error = Some(MtcError::UntrustedCosigner);
-                        Err(TlsError::General(
-                            "untrusted MTC cosigner(s): configure --anchors-dir or --log-id/--cosigner (or --bootstrap-test-pki for demo servers)"
-                                .into(),
-                        ))
+                        Err(TlsError::General(NO_TRUST_ANCHORS_FOR_MTC.into()))
                     }
                 }
                 Err(err) => {
@@ -350,9 +329,9 @@ impl HybridCertVerifier {
     }
 }
 
-/// Verifies an ML-DSA-65 handshake signature, which the crypto provider does not cover. It is
-/// accepted in TLS 1.3 only, and only from a certificate whose `SubjectPublicKeyInfo`
-/// algorithm is ML-DSA-65.
+/// Verifies an ML-DSA-65 handshake signature with the `ml-dsa` crate; rustls verifies every
+/// other scheme. It is accepted in TLS 1.3 only, and only from a certificate whose
+/// `SubjectPublicKeyInfo` algorithm is ML-DSA-65.
 fn verify_mldsa65_handshake_sig(
     message: &[u8],
     dss: &DigitallySignedStruct,
@@ -520,8 +499,8 @@ OPTIONS:
                              <key> is a file path (raw 1952B, hex, or PEM/DER SPKI)
                              or an inline hex string.
   --quorum <n>               Override required trusted cosignatures
-  --bootstrap-test-pki       Allow fetching /test-pki/{{anchors.txt,cosigner-pub.der}}
-                             when a server presents an unconfigured MTC
+  --bootstrap-test-pki       Retired: exits with an error (trust anchors are
+                             configured, not fetched from a server)
   --mtc-only                 Reject standard X.509 certificates (require id-alg-mtcProof)
   --inspect                  Inspect MTC or standard X.509 without enforcing trust anchors
   --full-body                Print the entire HTTP response body without truncation
@@ -531,6 +510,14 @@ OPTIONS:
   --insecure-skip-tls-sig    Skip TLS handshake CertificateVerify check (diagnostic only)
   -V, --version              Show client version
   -h, --help                 Show this help
+
+TRUST ANCHORS:
+  MTC trust anchors are configured, never fetched from the server: --log-id with
+  --cosigner; else --anchors-dir <dir> with a copy of the server's test-pki/;
+  else the anchors built into this binary from the test-pki/ of the checkout it
+  was built in, so a client built from the same checkout as the demo server,
+  after the server's first issue, verifies that server. --verify-cert looks for
+  a test-pki/ directory on disk before it uses the built-in anchors.
 
 EXAMPLES:
   mtc-client https://www.cloudflare.com
@@ -543,7 +530,8 @@ EXAMPLES:
     );
 }
 
-fn parse_args() -> Result<Args, String> {
+/// Parses the command-line arguments, without the program name.
+fn parse_args(raw_args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
         target: None,
         sni: None,
@@ -552,7 +540,6 @@ fn parse_args() -> Result<Args, String> {
         log_id: None,
         cosigners: Vec::new(),
         quorum: None,
-        bootstrap_test_pki: false,
         mtc_only: false,
         inspect: false,
         full_body: false,
@@ -562,7 +549,7 @@ fn parse_args() -> Result<Args, String> {
         insecure_skip_tls_sig: false,
     };
 
-    let mut it = env::args().skip(1);
+    let mut it = raw_args.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -596,7 +583,7 @@ fn parse_args() -> Result<Args, String> {
                 let v = it.next().ok_or("--quorum requires a number")?;
                 args.quorum = Some(v.parse().map_err(|_| "--quorum must be a positive integer")?);
             }
-            "--bootstrap-test-pki" => args.bootstrap_test_pki = true,
+            "--bootstrap-test-pki" => return Err(BOOTSTRAP_TEST_PKI_RETIRED.to_string()),
             "--mtc-only" => args.mtc_only = true,
             "--inspect" => args.inspect = true,
             "--full-body" => args.full_body = true,
@@ -991,10 +978,6 @@ fn extract_mldsa65_pub_from_spki(spki_der: &[u8]) -> Result<Vec<u8>, String> {
     Ok(pk)
 }
 
-fn is_allowed_bootstrap_path(path: &str) -> bool {
-    matches!(path, BOOTSTRAP_ANCHORS_PATH | BOOTSTRAP_COSIGNER_PUB_PATH)
-}
-
 /// How the response stream of a request ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StreamEnd {
@@ -1007,76 +990,6 @@ enum StreamEnd {
 /// The error of a response with neither `Content-Length` nor chunked transfer coding whose
 /// connection ended without a proper TLS close: its end cannot be told from a cut.
 const UNFRAMED_RESPONSE_WITHOUT_CLOSE: &str = "incomplete HTTP response: it has neither Content-Length nor chunked transfer coding, and the connection ended without a TLS close_notify";
-
-fn parse_http_200_body(raw: &[u8], end: StreamEnd) -> Result<Vec<u8>, String> {
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("malformed HTTP response: missing header terminator")?;
-    let header_text = std::str::from_utf8(&raw[..sep])
-        .map_err(|_| "malformed HTTP response: non-UTF-8 headers")?;
-    let mut lines = header_text.split("\r\n");
-    let status_line = lines.next().ok_or("malformed HTTP response: empty status line")?;
-    let mut status_parts = status_line.split_whitespace();
-    let proto = status_parts.next().unwrap_or("");
-    let code = status_parts.next().unwrap_or("");
-    if !proto.starts_with("HTTP/1.") || code != "200" {
-        return Err(format!(
-            "unexpected HTTP status '{}' (expected 200 OK)",
-            escape_remote_text(status_line, false)
-        ));
-    }
-
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((name, val)) = line.split_once(':') {
-            let lname = name.trim().to_ascii_lowercase();
-            let v = val.trim();
-            if lname == "content-length" {
-                content_length = Some(v.parse::<usize>().map_err(|_| {
-                    format!("invalid Content-Length '{}'", escape_remote_text(v, false))
-                })?);
-            } else if lname == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
-                chunked = true;
-            }
-        }
-    }
-
-    let raw_body = &raw[sep + 4..];
-    let body = if chunked {
-        decode_chunked_body(raw_body, MAX_BOOTSTRAP_BODY_BYTES)?
-    } else if let Some(cl) = content_length {
-        if cl > MAX_BOOTSTRAP_BODY_BYTES {
-            return Err(format!(
-                "bootstrap response too large ({cl} bytes > {MAX_BOOTSTRAP_BODY_BYTES})"
-            ));
-        }
-        if raw_body.len() < cl {
-            return Err(format!(
-                "truncated HTTP body (got {} bytes, expected {cl})",
-                raw_body.len()
-            ));
-        }
-        raw_body[..cl].to_vec()
-    } else {
-        if end == StreamEnd::UnexpectedEof {
-            return Err(UNFRAMED_RESPONSE_WITHOUT_CLOSE.into());
-        }
-        if raw_body.len() > MAX_BOOTSTRAP_BODY_BYTES {
-            return Err(format!(
-                "bootstrap response too large ({} bytes > {MAX_BOOTSTRAP_BODY_BYTES})",
-                raw_body.len()
-            ));
-        }
-        raw_body.to_vec()
-    };
-
-    if body.is_empty() {
-        return Err("empty HTTP response body".into());
-    }
-    Ok(body)
-}
 
 fn decode_chunked_body(mut input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
@@ -1372,108 +1285,6 @@ fn read_bounded(
     }
 }
 
-fn fetch_bootstrap_file(
-    sock_addr: std::net::SocketAddr,
-    server_name: ServerName<'static>,
-    host_header: &str,
-    path: &str,
-    timeout: Duration,
-    insecure_skip_tls_sig: bool,
-) -> Result<Vec<u8>, String> {
-    if !is_allowed_bootstrap_path(path) {
-        return Err(format!("refusing disallowed bootstrap path '{path}'"));
-    }
-
-    let provider = rustls_rustcrypto::provider();
-    let report = Arc::new(Mutex::new(CertReport::default()));
-    let verifier = Arc::new(HybridCertVerifier {
-        anchors: None,
-        webpki: None,
-        inspect_only: true,
-        allow_bootstrap: false,
-        mtc_only: false,
-        insecure_skip_tls_sig,
-        algs: provider.signature_verification_algorithms,
-        report,
-    });
-    let config = ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS config error: {e}"))?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-
-    let deadline = RequestDeadline::start(timeout)?;
-    let tcp = connect_with_deadline(
-        sock_addr,
-        deadline,
-        &format!("TCP connect failed while fetching {path}"),
-    )?;
-
-    let conn = ClientConnection::new(Arc::new(config), server_name)
-        .map_err(|e| format!("TLS client init failed while fetching {path}: {e}"))?;
-    let mut tls = StreamOwned::new(conn, tcp);
-
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: mtc-windows-client/{VERSION}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    );
-    tls.write_all(req.as_bytes())
-        .and_then(|_| tls.flush())
-        .map_err(|e| deadline.io_error(&format!("HTTPS bootstrap request for {path} failed"), e))?;
-
-    let (raw, end) = read_bounded(&mut tls, MAX_BOOTSTRAP_BODY_BYTES + 8192, deadline)?;
-    parse_http_200_body(&raw, end).map_err(|e| format!("bootstrap fetch {path} failed: {e}"))
-}
-
-fn bootstrap_anchors_over_https(
-    sock_addr: std::net::SocketAddr,
-    server_name: &ServerName<'static>,
-    host_header: &str,
-    timeout: Duration,
-    insecure_skip_tls_sig: bool,
-) -> Result<(TrustAnchors, String), String> {
-    println!(
-        "Bootstrapping anchors from https://{host_header}{BOOTSTRAP_ANCHORS_PATH} and {BOOTSTRAP_COSIGNER_PUB_PATH} ..."
-    );
-    let anchors_bytes = fetch_bootstrap_file(
-        sock_addr,
-        server_name.clone(),
-        host_header,
-        BOOTSTRAP_ANCHORS_PATH,
-        timeout,
-        insecure_skip_tls_sig,
-    )?;
-    let anchors_txt = std::str::from_utf8(&anchors_bytes)
-        .map_err(|_| "bootstrap anchors.txt is not valid UTF-8")?;
-    let parsed = parse_anchors_txt(anchors_txt)?;
-
-    // Always fetch strictly `/test-pki/cosigner-pub.der` — never any other path from `/test-pki/`.
-    let spki_bytes = fetch_bootstrap_file(
-        sock_addr,
-        server_name.clone(),
-        host_header,
-        BOOTSTRAP_COSIGNER_PUB_PATH,
-        timeout,
-        insecure_skip_tls_sig,
-    )?;
-    let public_key = extract_mldsa65_pub_from_spki(&spki_bytes)?;
-
-    let anchors = TrustAnchors::new(
-        parsed.log_id,
-        vec![TrustedCosigner {
-            id: parsed.cosigner_id,
-            public_key,
-        }],
-        parsed.quorum,
-    )
-    .map_err(|e| format!("invalid bootstrapped trust anchors: {e}"))?;
-
-    Ok((
-        anchors,
-        format!("https://{host_header}/test-pki/{{anchors.txt,cosigner-pub.der}}"),
-    ))
-}
-
 fn load_anchors_from_dir(dir: &Path) -> Result<(TrustAnchors, String), String> {
     let anchors_path = dir.join("anchors.txt");
     let txt = fs::read_to_string(&anchors_path)
@@ -1633,6 +1444,24 @@ fn resolve_offline_anchors(args: &Args) -> Result<(Option<TrustAnchors>, String)
     };
     let (anchors, desc) = apply_cli_overrides(args, base, source)?;
     Ok((Some(anchors), desc))
+}
+
+/// The MTC trust anchors of a connection, with their description: `--log-id` with
+/// `--cosigner`, then `--anchors-dir`, otherwise the anchors built into the binary, with
+/// the other anchor options applied. `None` when neither of the first two is given and
+/// either `--inspect` is given or the binary has no built-in anchors.
+fn resolve_network_anchors(args: &Args) -> Result<Option<(TrustAnchors, String)>, String> {
+    if let Some(direct) = resolve_direct_cli_anchors(args)? {
+        return Ok(Some(direct));
+    }
+    let (base, source) = if let Some(dir) = &args.anchors_dir {
+        load_anchors_from_dir(dir)?
+    } else if args.inspect || !cfg!(has_embedded_test_pki) {
+        return Ok(None);
+    } else {
+        load_embedded_anchors()?
+    };
+    apply_cli_overrides(args, base, source).map(Some)
 }
 
 fn print_inspected(insp: &InspectedMtc) {
@@ -1841,36 +1670,25 @@ fn run_network(args: &Args) -> Result<(), String> {
     let provider = Arc::new(rustls_rustcrypto::provider());
     let webpki = build_webpki_verifier(&provider, args.ca_bundle.as_deref())?;
 
-    // Determine any explicitly pre-configured MTC anchors (no network bootstrap yet!).
-    let mut configured_anchors: Option<(TrustAnchors, String)> = None;
-    if let Some((direct, desc)) = resolve_direct_cli_anchors(args)? {
-        configured_anchors = Some((direct, desc));
-    } else if let Some(dir) = &args.anchors_dir {
-        let (base, source) = load_anchors_from_dir(dir)?;
-        configured_anchors = Some(apply_cli_overrides(args, base, source)?);
-    }
-
+    let configured_anchors = resolve_network_anchors(args)?;
     let inspect_only = args.inspect && configured_anchors.is_none();
-    let initial_anchors_desc = configured_anchors
-        .as_ref()
-        .map(|(_, d)| d.clone())
-        .unwrap_or_else(|| {
-            if inspect_only {
-                "skipped (--inspect)".to_string()
-            } else {
-                "auto (WebPKI for X.509; MTC anchors or demo bootstrap for MTC)".to_string()
-            }
-        });
+    let anchors_desc = match &configured_anchors {
+        Some((_, desc)) => desc.clone(),
+        None if inspect_only => "skipped (--inspect)".to_string(),
+        None => {
+            "none: this binary has no built-in trust anchors (WebPKI for X.509; an MTC is refused)"
+                .to_string()
+        }
+    };
 
     println!("Connecting to {addr_str} (SNI={sni_str}, path={path}) ...");
-    println!("Trust Policy        : {initial_anchors_desc}");
+    println!("Trust Policy        : {anchors_desc}");
 
     let report = Arc::new(Mutex::new(CertReport::default()));
     let verifier = Arc::new(HybridCertVerifier {
-        anchors: configured_anchors.as_ref().map(|(a, _)| a.clone()),
-        webpki: Some(Arc::clone(&webpki)),
+        anchors: configured_anchors.map(|(a, _)| a),
+        webpki: Some(webpki),
         inspect_only,
-        allow_bootstrap: args.bootstrap_test_pki,
         mtc_only: args.mtc_only,
         insecure_skip_tls_sig: args.insecure_skip_tls_sig,
         algs: provider.signature_verification_algorithms,
@@ -1879,7 +1697,7 @@ fn run_network(args: &Args) -> Result<(), String> {
 
     match execute_https_get(
         sock_addr,
-        server_name.clone(),
+        server_name,
         &host_header,
         &path,
         timeout,
@@ -1890,71 +1708,15 @@ fn run_network(args: &Args) -> Result<(), String> {
             let rep = report.lock().unwrap();
             dump_cert_if_requested(args, &rep);
             println!("TLS Handshake       : {:?} / {:?}", res.proto, res.cipher);
-            print_report(&rep, inspect_only, false);
+            print_report(&rep, inspect_only);
             print_http_response(&res.response, args.full_body);
             Ok(())
         }
-        Err(first_err) => {
-            let needs_bootstrap = {
-                let rep = report.lock().unwrap();
-                rep.needs_demo_bootstrap
-            };
-            if !needs_bootstrap {
-                let rep = report.lock().unwrap();
-                dump_cert_if_requested(args, &rep);
-                print_report(&rep, inspect_only, false);
-                return Err(first_err);
-            }
-
-            // Server presented an MTC (`id-alg-mtcProof`) with a demo cosigner (PEN 32473.*)
-            // or `--bootstrap-test-pki` was set. Fetch strictly `/test-pki/anchors.txt` and
-            // `/test-pki/cosigner-pub.der`, then verify the MTC on a fresh TLS connection.
-            let (base, source) = bootstrap_anchors_over_https(
-                sock_addr,
-                &server_name,
-                &host_header,
-                timeout,
-                args.insecure_skip_tls_sig,
-            )?;
-            let (bootstrapped_anchors, anchors_desc) = apply_cli_overrides(args, base, source)?;
-            println!("Trust Anchors       : {anchors_desc}");
-
-            let report2 = Arc::new(Mutex::new(CertReport::default()));
-            let verifier2 = Arc::new(HybridCertVerifier {
-                anchors: Some(bootstrapped_anchors),
-                webpki: Some(Arc::clone(&webpki)),
-                inspect_only: false,
-                allow_bootstrap: false,
-                mtc_only: true,
-                insecure_skip_tls_sig: args.insecure_skip_tls_sig,
-                algs: provider.signature_verification_algorithms,
-                report: Arc::clone(&report2),
-            });
-
-            match execute_https_get(
-                sock_addr,
-                server_name,
-                &host_header,
-                &path,
-                timeout,
-                &provider,
-                verifier2,
-            ) {
-                Ok(res) => {
-                    let rep = report2.lock().unwrap();
-                    dump_cert_if_requested(args, &rep);
-                    println!("TLS Handshake       : {:?} / {:?}", res.proto, res.cipher);
-                    print_report(&rep, false, true);
-                    print_http_response(&res.response, args.full_body);
-                    Ok(())
-                }
-                Err(err2) => {
-                    let rep = report2.lock().unwrap();
-                    dump_cert_if_requested(args, &rep);
-                    print_report(&rep, false, true);
-                    Err(err2)
-                }
-            }
+        Err(err) => {
+            let rep = report.lock().unwrap();
+            dump_cert_if_requested(args, &rep);
+            print_report(&rep, inspect_only);
+            Err(err)
         }
     }
 }
@@ -1977,7 +1739,7 @@ fn print_x509_summary(summary: &X509Summary) {
     println!("  SPKI Algorithm OID  : {}", summary.spki_alg_oid);
 }
 
-fn print_report(rep: &CertReport, inspect_only: bool, used_demo_bootstrap: bool) {
+fn print_report(rep: &CertReport, inspect_only: bool) {
     let mode_label = match rep.mode {
         CertMode::Mtc => "Merkle Tree Certificate (id-alg-mtcProof)",
         CertMode::StandardX509 => "Standard X.509 (WebPKI)",
@@ -2018,17 +1780,10 @@ fn print_report(rep: &CertReport, inspect_only: bool, used_demo_bootstrap: bool)
                 print_inspected(insp);
             }
             if let Some(ver) = &rep.verified {
-                if used_demo_bootstrap {
-                    println!(
-                        "MTC VERIFICATION    : OK ({} trusted cosignature(s) verified; demo TOFU bootstrap)",
-                        ver.verified_cosigners.len()
-                    );
-                } else {
-                    println!(
-                        "MTC VERIFICATION    : OK ({} trusted cosignature(s) verified)",
-                        ver.verified_cosigners.len()
-                    );
-                }
+                println!(
+                    "MTC VERIFICATION    : OK ({} trusted cosignature(s) verified)",
+                    ver.verified_cosigners.len()
+                );
             } else if inspect_only {
                 println!(
                     "MTC VERIFICATION    : SKIPPED (inspect mode; omit --inspect to verify)"
@@ -2046,7 +1801,7 @@ fn print_report(rep: &CertReport, inspect_only: bool, used_demo_bootstrap: bool)
 }
 
 fn main() {
-    let args = match parse_args() {
+    let args = match parse_args(env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("Error: {e}\n");
@@ -2087,34 +1842,62 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_allowlist_permits_only_two_files() {
-        assert!(is_allowed_bootstrap_path("/test-pki/anchors.txt"));
-        assert!(is_allowed_bootstrap_path("/test-pki/cosigner-pub.der"));
-        assert!(!is_allowed_bootstrap_path("/test-pki/mtc.der"));
-        assert!(!is_allowed_bootstrap_path("/test-pki/../demo-pki.bin"));
-        assert!(!is_allowed_bootstrap_path("/test-pki/private.key"));
-        assert!(!is_allowed_bootstrap_path("/"));
+    fn bootstrap_test_pki_option_is_retired() {
+        let raw_args = ["https://mtc.test:18443", "--bootstrap-test-pki"].map(String::from);
+        assert_eq!(
+            parse_args(raw_args).err().as_deref(),
+            Some(BOOTSTRAP_TEST_PKI_RETIRED)
+        );
+    }
+
+    /// The arguments of a connection to the demo server with `anchors_dir` as
+    /// `--anchors-dir` and no other option.
+    fn network_args(anchors_dir: Option<PathBuf>) -> Args {
+        Args {
+            target: Some("https://mtc.test:18443".to_string()),
+            sni: None,
+            anchors_dir,
+            ca_bundle: None,
+            log_id: None,
+            cosigners: Vec::new(),
+            quorum: None,
+            mtc_only: false,
+            inspect: false,
+            full_body: false,
+            dump_cert: None,
+            verify_cert: None,
+            timeout_secs: 10,
+            insecure_skip_tls_sig: false,
+        }
+    }
+
+    #[cfg(has_embedded_test_pki)]
+    #[test]
+    fn network_anchors_are_the_built_in_ones_without_an_anchor_option() {
+        let (anchors, desc) = resolve_network_anchors(&network_args(None))
+            .expect("network anchors")
+            .expect("anchors present");
+        let (built_in, source) = load_embedded_anchors().expect("embedded test-pki anchors");
+        assert_eq!(desc, describe_anchors(&built_in, &source));
+        assert_eq!(anchors.log_id, built_in.log_id);
+        assert_eq!(anchors.cosigners.len(), 1);
+        assert_eq!(anchors.cosigners[0].id, built_in.cosigners[0].id);
+        assert_eq!(
+            anchors.cosigners[0].public_key,
+            built_in.cosigners[0].public_key
+        );
+        assert_eq!(anchors.quorum, built_in.quorum);
     }
 
     #[test]
-    fn parse_http_200_body_handles_plain_chunked_and_errors() {
-        let plain = b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 4\r\n\r\n\x00\x01\xff\xfe";
-        assert_eq!(
-            parse_http_200_body(plain, StreamEnd::Closed).unwrap(),
-            vec![0x00, 0x01, 0xff, 0xfe]
-        );
-
-        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
-        assert_eq!(
-            parse_http_200_body(chunked, StreamEnd::Closed).unwrap(),
-            b"abcde"
-        );
-
-        let redirect = b"HTTP/1.1 302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n";
-        assert!(parse_http_200_body(redirect, StreamEnd::Closed).is_err());
-
-        let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope";
-        assert!(parse_http_200_body(not_found, StreamEnd::Closed).is_err());
+    fn anchors_dir_is_used_instead_of_the_built_in_anchors() {
+        // A directory without anchors.txt: the error names the file in that directory, so
+        // the anchors are read from it, and the built-in ones are not used in its place.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let err = resolve_network_anchors(&network_args(Some(dir.clone())))
+            .expect_err("no anchors.txt in the directory");
+        let expected = format!("failed to read {}: ", dir.join("anchors.txt").display());
+        assert!(err.starts_with(&expected), "{err}");
     }
 
     #[test]
@@ -2143,12 +1926,6 @@ mod tests {
         assert_eq!(escape_remote_text("a\r\nb", true), "a\nb");
         assert_eq!(escape_remote_text("a\rb", true), "a\\u{d}b");
         assert_eq!(escape_remote_text("a\r\nb", false), "a\\u{d}\\u{a}b");
-        let err = parse_http_200_body(b"HTTP/1.1 404 \x1b[2J\r\n\r\n", StreamEnd::Closed)
-            .expect_err("a status other than 200 is an error");
-        assert_eq!(
-            err,
-            "unexpected HTTP status 'HTTP/1.1 404 \\u{1b}[2J' (expected 200 OK)"
-        );
     }
 
     #[test]
@@ -2178,10 +1955,6 @@ mod tests {
         let unframed = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nbody";
         assert_eq!(
             check_http_response_complete(unframed, StreamEnd::UnexpectedEof),
-            Err(UNFRAMED_RESPONSE_WITHOUT_CLOSE.to_string())
-        );
-        assert_eq!(
-            parse_http_200_body(unframed, StreamEnd::UnexpectedEof),
             Err(UNFRAMED_RESPONSE_WITHOUT_CLOSE.to_string())
         );
 
@@ -2221,10 +1994,6 @@ mod tests {
         assert_eq!(
             check_http_response_complete(unframed, StreamEnd::Closed),
             Ok(())
-        );
-        assert_eq!(
-            parse_http_200_body(unframed, StreamEnd::Closed),
-            Ok(b"body".to_vec())
         );
 
         let no_content = b"HTTP/1.1 204 No Content\r\n\r\n";
@@ -2390,18 +2159,33 @@ mod tests {
     }
 
     /// A verifier without a WebPKI verifier, so every handshake signature takes the client's
-    /// own path, as on the connection that fetches the trust anchors.
+    /// own path.
     fn verifier_without_webpki() -> HybridCertVerifier {
         HybridCertVerifier {
             anchors: None,
             webpki: None,
             inspect_only: true,
-            allow_bootstrap: false,
             mtc_only: false,
             insecure_skip_tls_sig: false,
             algs: rustls_rustcrypto::provider().signature_verification_algorithms,
             report: Arc::new(Mutex::new(CertReport::default())),
         }
+    }
+
+    #[test]
+    fn mtc_on_a_connection_without_trust_anchors_is_refused() {
+        // No trust anchors and no --inspect: a binary built without test-pki/, given no
+        // anchor option.
+        let verifier = HybridCertVerifier {
+            inspect_only: false,
+            ..verifier_without_webpki()
+        };
+        let cert = mtc_with_spki(&spki_with(&ED25519_OID_DER, &[0x01; 32]));
+        let server_name = ServerName::try_from("example.test").expect("server name");
+        let err = verifier
+            .verify_server_cert(&cert, &[], &server_name, &[], UnixTime::now())
+            .expect_err("an MTC without trust anchors");
+        assert_eq!(err, TlsError::General(NO_TRUST_ANCHORS_FOR_MTC.into()));
     }
 
     #[test]
@@ -2513,23 +2297,19 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
         let (anchors, _) = load_embedded_anchors().expect("embedded test-pki anchors");
         assert_eq!(anchors.log_id.to_oid_dotted(), "32473.100.0.1");
         assert_eq!(anchors.cosigners.len(), 1);
-        assert_eq!(anchors.cosigners[0].id.to_oid_dotted(), "32473.1");
+        assert_eq!(anchors.cosigners[0].id.to_oid_dotted(), "32473.100");
         assert_eq!(anchors.cosigners[0].public_key.len(), 1952);
         assert_eq!(anchors.quorum, 1);
 
+        // The sample is the certificate the demo CA issued last, at any index of log 1.
         let cert = include_bytes!("../../test-pki/mtc.der");
         let verified = verify_standalone_mtc(cert, &anchors).expect("sample MTC must verify");
         assert_eq!(verified.inspected.log_number, 1);
-        assert_eq!(verified.inspected.index, 0);
+        assert_eq!(
+            verified.inspected.parsed.serial,
+            (1u64 << 48) | verified.inspected.index
+        );
         assert_eq!(verified.verified_cosigners.len(), 1);
-    }
-
-    #[test]
-    fn demo_pen_detection_matches_rfc5612_only() {
-        assert!(is_demo_pen_id(&TrustAnchorId::from_oid_dotted("32473.1").unwrap()));
-        assert!(is_demo_pen_id(&TrustAnchorId::from_oid_dotted("32473.100.0.1").unwrap()));
-        assert!(!is_demo_pen_id(&TrustAnchorId::from_oid_dotted("44363.1").unwrap()));
-        assert!(!is_demo_pen_id(&TrustAnchorId::from_oid_dotted("324730.1").unwrap()));
     }
 
     #[cfg(has_embedded_test_pki)]
@@ -2543,11 +2323,10 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
             ca_bundle: None,
             log_id: Some("32473.100.0.1".to_string()),
             cosigners: vec![(
-                "81fd5901".to_string(),
+                "81fd5964".to_string(),
                 test_pki.join("cosigner-pub.der").to_string_lossy().into_owned(),
             )],
             quorum: Some(1),
-            bootstrap_test_pki: false,
             mtc_only: false,
             inspect: false,
             full_body: false,
@@ -2559,7 +2338,7 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
         let (anchors, _) = resolve_offline_anchors(&args).expect("manual override anchors");
         let anchors = anchors.expect("anchors present");
         assert_eq!(anchors.log_id.to_oid_dotted(), "32473.100.0.1");
-        assert_eq!(anchors.cosigners[0].id.to_oid_dotted(), "32473.1");
+        assert_eq!(anchors.cosigners[0].id.to_oid_dotted(), "32473.100");
         let cert = include_bytes!("../../test-pki/mtc.der");
         verify_standalone_mtc(cert, &anchors).expect("override anchors verify sample MTC");
     }
@@ -2622,7 +2401,6 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
             anchors: None,
             webpki: None,
             inspect_only: true,
-            allow_bootstrap: false,
             mtc_only: false,
             insecure_skip_tls_sig: false,
             algs: provider.signature_verification_algorithms,
@@ -2678,7 +2456,6 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
             anchors: None,
             webpki: None,
             inspect_only: true,
-            allow_bootstrap: false,
             mtc_only: false,
             insecure_skip_tls_sig: false,
             algs: provider.signature_verification_algorithms,

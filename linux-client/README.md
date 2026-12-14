@@ -4,10 +4,9 @@ A Linux test client for **Merkle Tree Certificates (MTC)** implementing
 `draft-ietf-plants-merkle-tree-certs-09`, part of
 [merkle-works](https://github.com/rjorgensen123/merkle-works).
 
-Unlike `windows-client/` (standalone, pure-Rust, because `krypto` did not build on
-Windows at the time), this client is built **on the `mtc-works` crate itself** (path
-dependency on the repository root) plus `krypto` — the same engine `nettls` will consume.
-It exists to prove the crate works for an external client on Linux.
+Unlike `windows-client/` (standalone, pure-Rust), this client is built **on the
+`mtc-works` crate itself** (path dependency on the repository root) and on `krypto`, which
+the crate builds on. It exists to prove the crate works for an external client on Linux.
 
 - **Type:** Rust CLI binary (`mtc-linux-client`), blocking std I/O + rustls (aws-lc-rs)
 - **License:** MIT or Apache-2.0, at your choice
@@ -21,17 +20,16 @@ It exists to prove the crate works for an external client on Linux.
 ## Modes
 
 ```sh
-# 1. Our own files: demo anchors (embedded test-pki, --anchors-dir, or bootstrapped
-#    from the origin's allowlisted /test-pki/ paths), then a verified TLS connection.
-#    The demo certificate is issued for the host name in the server's server.conf,
-#    'mtc.test' in its example file:
+# 1. Our own files: the demo trust anchors (see "Trust anchor files"), then a verified
+#    TLS connection. The demo certificate is issued for the host name in the server's
+#    server.conf, 'mtc.test' in its example file:
 mtc-linux-client demo 127.0.0.1:18443 --sni mtc.test
 
 # 2. Any internet host: reads the presented certificate. If it is an MTC, shows the
-#    proof (subtree range, inclusion proof, cosigners) and verifies cosignatures when
-#    the origin publishes anchors (same /test-pki/ allowlist); if not, verifies it as
-#    X.509 against the system root store, as mode 3 does (chain, server name, validity
-#    time), and shows the X.509 view:
+#    proof (subtree range, inclusion proof, cosigners) and verifies its cosignatures
+#    against the same trust anchors; if not, verifies it as X.509 against the system
+#    root store, as mode 3 does (chain, server name, validity time), and shows the
+#    X.509 view:
 mtc-linux-client mtc www.cloudflare.com
 
 # 3. Plain certificate: HTTPS GET verified against the system root store, chain printed:
@@ -44,11 +42,21 @@ request as a whole, from the TCP connect until the response has been read; defau
 
 ## Trust anchor files
 
-`anchors.txt` (log_id, cosigner_id, quorum) + `cosigner-pub.der` (SPKI wrapping the raw
-1952-byte ML-DSA-65 public key), as published by the repository's `test-pki/` and by the
-demo server under `/test-pki/`. The bootstrap fetch is restricted to those two paths and
-never verifies the peer certificate (it only carries public files); the actual connection
-is verified.
+The trust anchors of `demo` and `mtc` are configuration
+(draft-ietf-plants-merkle-tree-certs-09 §7.1): the client does not fetch them from the
+server it verifies. They are either
+
+- **built into the binary** (the default): `anchors.txt` and `cosigner-pub.der` from the
+  `test-pki/` of the checkout the client was built in. The demo server's first `issue` in a
+  checkout creates the demo CA and writes its anchors there, and every later certificate
+  comes from the same CA, so a client built from the same checkout as the server, after
+  that first `issue`, verifies that server, also when the binary is copied to another
+  machine; or
+- **given with `--anchors-dir DIR`**: a copy of the server's `test-pki/` directory, used in
+  place of the built-in anchors.
+
+`anchors.txt` holds log_id, cosigner_id and quorum; `cosigner-pub.der` is the SPKI wrapping
+the raw 1952-byte ML-DSA-65 public key.
 
 ## Build and test
 

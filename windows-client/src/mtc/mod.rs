@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![allow(dead_code)]
 //! Standalone MTC core for `merkle-works` (`draft-ietf-plants-merkle-tree-certs-09`),
-//! using pure-Rust `sha2` and `ml-dsa` instead of `krypto` so it builds and runs on Windows.
+//! using the pure-Rust crates `sha2` and `ml-dsa`, so it builds without a C/MSVC toolchain.
 
 pub mod anchor;
 pub mod cert;
