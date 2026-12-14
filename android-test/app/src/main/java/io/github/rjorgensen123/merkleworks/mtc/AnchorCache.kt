@@ -8,9 +8,9 @@ import android.content.Context
 import org.json.JSONObject
 
 /**
- * App-private storage of the last URL entered. The app uses it for nothing else: its
- * functions for trust anchors are unused, since the trust anchors are bundled with the app
- * at build time.
+ * Local app-private cache for public trust anchors fetched over HTTPS from
+ * `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der`, plus the last entered URL.
+ * No private keys are stored.
  */
 class AnchorCache(context: Context) {
     private val prefs = context.getSharedPreferences("mtc_anchor_cache", Context.MODE_PRIVATE)

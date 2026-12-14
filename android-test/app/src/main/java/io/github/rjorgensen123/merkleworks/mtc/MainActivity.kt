@@ -50,6 +50,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -98,6 +99,17 @@ class MainActivity : ComponentActivity() {
                             mainHandler.post { onDone(result) }
                         }
                     },
+                    runBootstrapAsync = { task, onDone ->
+                        ioExecutor.execute {
+                            val result = runCatching(task).getOrElse { err ->
+                                BootstrapResult(
+                                    ok = false,
+                                    error = "${err.javaClass.simpleName}: ${err.message}",
+                                )
+                            }
+                            mainHandler.post { onDone(result) }
+                        }
+                    },
                 )
             }
         }
@@ -121,6 +133,7 @@ private fun MtcTestScreen(
     engineInfo: EngineInfo,
     anchorCache: AnchorCache,
     runAsync: (() -> FetchResult, (FetchResult) -> Unit) -> Unit,
+    runBootstrapAsync: (() -> BootstrapResult, (BootstrapResult) -> Unit) -> Unit,
 ) {
     var mode by remember { mutableStateOf(FetchMode.AUTO) }
     var url by remember { mutableStateOf(anchorCache.loadLastUrl("https://www.cloudflare.com/")) }
@@ -129,9 +142,18 @@ private fun MtcTestScreen(
     var cosignerId by remember { mutableStateOf("") }
     var quorum by remember { mutableStateOf("") }
     var inspectOnly by remember { mutableStateOf(false) }
+    var allowServerBootstrap by remember { mutableStateOf(true) }
     var showAdvanced by remember { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
+    var bootstrapStatus by remember { mutableStateOf<String?>(null) }
+    var bootstrapError by remember { mutableStateOf<String?>(null) }
+    var cacheVersion by remember { mutableIntStateOf(0) }
     var result by remember { mutableStateOf<FetchResult?>(null) }
+
+    val currentOrigin = remember(url) { AnchorCache.extractOrigin(url) }
+    val cachedAnchors = remember(currentOrigin, cacheVersion) {
+        currentOrigin?.let { anchorCache.get(it) }
+    }
 
     Scaffold(
         topBar = {
@@ -164,7 +186,7 @@ private fun MtcTestScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Mode switch: Auto (MTC -> X.509 fallback) | MTC only | X.509 only
+            // Mode switch: Auto (server /test-pki/ -> MTC -> X.509) | MTC only | X.509 only
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 SegmentedButton(
                     selected = mode == FetchMode.AUTO,
@@ -192,9 +214,9 @@ private fun MtcTestScreen(
             Text(
                 text = when (mode) {
                     FetchMode.AUTO ->
-                        "Checks the certificate first: uses MTC if the server sends id-alg-mtcProof, otherwise falls back automatically to standard X.509 against Android's system CAs."
+                        "1) Tries /test-pki/anchors.txt & cosigner-pub.der from the server first to verify MTC; 2) if absent, tries MTC with bundled anchors; 3) if MTC fails, falls back to standard X.509 against Android's system CAs."
                     FetchMode.MTC ->
-                        "Strict MTC mode (fail-closed): requires a Merkle Tree Certificate (RFC 9162 + ML-DSA-65) and rejects standard X.509 certificates."
+                        "Strict MTC mode (fail-closed): tries server /test-pki/ anchors first if present, otherwise bundled anchors; never falls back to X.509."
                     FetchMode.X509 ->
                         "Verifies only a standard X.509 certificate chain against Android's system CAs (HttpsURLConnection)."
                 },
@@ -204,7 +226,11 @@ private fun MtcTestScreen(
 
             OutlinedTextField(
                 value = url,
-                onValueChange = { url = it },
+                onValueChange = {
+                    url = it
+                    bootstrapStatus = null
+                    bootstrapError = null
+                },
                 label = { Text("URL / file to fetch") },
                 placeholder = { Text("https://server:port/") },
                 singleLine = true,
@@ -224,26 +250,127 @@ private fun MtcTestScreen(
                 presets.forEach { (label, presetUrl) ->
                     FilterChip(
                         selected = url.trim() == presetUrl,
-                        onClick = { url = presetUrl },
+                        onClick = {
+                            url = presetUrl
+                            bootstrapStatus = null
+                            bootstrapError = null
+                        },
                         label = { Text(label) },
                     )
                 }
             }
 
             if (mode == FetchMode.AUTO || mode == FetchMode.MTC) {
-                Row(
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    ),
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "MTC trust anchors: bundled with the app at build time",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TextButton(onClick = { showAdvanced = !showAdvanced }) {
-                        Text(if (showAdvanced) "Hide advanced" else "Advanced")
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "MTC Trust Anchors",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            TextButton(onClick = { showAdvanced = !showAdvanced }) {
+                                Text(if (showAdvanced) "Hide advanced" else "Advanced")
+                            }
+                        }
+
+                        if (cachedAnchors != null) {
+                            Text(
+                                text = "Cached from ${cachedAnchors.origin}/test-pki/",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = "log=${cachedAnchors.logId} · cosigner=${cachedAnchors.cosignerId} · quorum=${cachedAnchors.quorum}\nkey SHA-256: ${cachedAnchors.cosignerKeySha256.take(24)}…",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        } else {
+                            Text(
+                                text = if (allowServerBootstrap) {
+                                    "No cached anchors for ${currentOrigin ?: "this server"}. Will try ${engineInfo.bootstrapAnchorsPath} & ${engineInfo.bootstrapCosignerKeyPath} first, then bundled anchors."
+                                } else {
+                                    "Server /test-pki/ fetch disabled; using bundled anchors only."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        bootstrapStatus?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        bootstrapError?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    loading = true
+                                    bootstrapStatus = null
+                                    bootstrapError = null
+                                    val targetUrl = url
+                                    val sniVal = sni
+                                    anchorCache.saveLastUrl(targetUrl)
+                                    runBootstrapAsync(
+                                        { MtcNative.bootstrap(url = targetUrl, sni = sniVal) },
+                                        { bres ->
+                                            loading = false
+                                            if (bres.ok && bres.anchors != null) {
+                                                anchorCache.save(bres.anchors)
+                                                cacheVersion++
+                                                bootstrapStatus =
+                                                    "Fetched anchors from ${bres.anchors.origin}/test-pki/ (${bres.elapsedMs} ms)"
+                                            } else {
+                                                bootstrapError = bres.error ?: "Anchor fetch failed"
+                                            }
+                                        },
+                                    )
+                                },
+                                enabled = !loading && currentOrigin != null,
+                            ) {
+                                Text(if (cachedAnchors != null) "Refresh anchors" else "Fetch test-pki")
+                            }
+
+                            if (cachedAnchors != null && currentOrigin != null) {
+                                TextButton(
+                                    onClick = {
+                                        anchorCache.remove(currentOrigin)
+                                        cacheVersion++
+                                        bootstrapStatus = "Cleared cached anchors for $currentOrigin"
+                                        bootstrapError = null
+                                    },
+                                    enabled = !loading,
+                                ) {
+                                    Text("Clear")
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -259,6 +386,21 @@ private fun MtcTestScreen(
                                 .padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Fetch /test-pki/ anchors from server first when available",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Switch(
+                                    checked = allowServerBootstrap,
+                                    onCheckedChange = { allowServerBootstrap = it },
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -315,6 +457,8 @@ private fun MtcTestScreen(
                 Button(
                     onClick = {
                         loading = true
+                        bootstrapStatus = null
+                        bootstrapError = null
                         val activeMode = mode
                         val targetUrl = url
                         val sniVal = sni
@@ -322,6 +466,8 @@ private fun MtcTestScreen(
                         val cosignerIdVal = cosignerId
                         val quorumVal = quorum
                         val inspectVal = inspectOnly
+                        val serverBootstrapVal = allowServerBootstrap
+                        val anchorsSnapshot = cachedAnchors
                         anchorCache.saveLastUrl(targetUrl)
                         runAsync(
                             {
@@ -330,31 +476,55 @@ private fun MtcTestScreen(
                                     FetchMode.MTC -> MtcNative.fetch(
                                         url = targetUrl,
                                         sni = sniVal,
+                                        cachedAnchors = anchorsSnapshot,
                                         logIdOverride = logIdVal,
                                         cosignerIdOverride = cosignerIdVal,
                                         quorumOverride = quorumVal,
                                         inspectOnly = inspectVal,
+                                        allowTestPkiBootstrap = serverBootstrapVal,
                                     )
                                     FetchMode.AUTO -> {
                                         val mtcRes = MtcNative.fetch(
                                             url = targetUrl,
                                             sni = sniVal,
+                                            cachedAnchors = anchorsSnapshot,
                                             logIdOverride = logIdVal,
                                             cosignerIdOverride = cosignerIdVal,
                                             quorumOverride = quorumVal,
                                             inspectOnly = inspectVal,
+                                            allowTestPkiBootstrap = serverBootstrapVal,
                                         )
-                                        if (mtcRes.isMtcCert == false && !inspectVal) {
-                                            val oidTxt = mtcRes.leafSigAlgOid ?: "unknown OID"
+                                        if (!mtcRes.ok && !inspectVal) {
                                             val x509Res = StandardX509Client.fetch(targetUrl)
-                                            x509Res.copy(
-                                                elapsedMs = mtcRes.elapsedMs + x509Res.elapsedMs,
-                                                isMtcCert = false,
-                                                leafSigAlgOid = mtcRes.leafSigAlgOid,
-                                                fellBackToX509 = true,
-                                                fallbackReason =
-                                                    "Server sent a standard X.509 certificate ($oidTxt), not an MTC (id-alg-mtcProof) — fell back to Android's system CAs.",
-                                            )
+                                            val totalMs = mtcRes.elapsedMs + x509Res.elapsedMs
+                                            val reason = if (mtcRes.isMtcCert == false) {
+                                                val oidTxt = mtcRes.leafSigAlgOid ?: "unknown OID"
+                                                "No /test-pki/ anchors on server and certificate is standard X.509 ($oidTxt), not MTC — fell back to Android system CAs."
+                                            } else {
+                                                "MTC verification did not succeed (${mtcRes.error ?: "failed"}) — fell back to standard X.509 against Android system CAs."
+                                            }
+                                            if (x509Res.ok) {
+                                                x509Res.copy(
+                                                    elapsedMs = totalMs,
+                                                    isMtcCert = mtcRes.isMtcCert,
+                                                    leafSigAlgOid = mtcRes.leafSigAlgOid,
+                                                    fellBackToX509 = true,
+                                                    fallbackReason = reason,
+                                                )
+                                            } else if (mtcRes.isMtcCert == true) {
+                                                mtcRes.copy(
+                                                    elapsedMs = totalMs,
+                                                    error = "${mtcRes.error ?: "MTC verification failed"}\n\nStandard X.509 fallback also failed:\n${x509Res.error ?: "unknown error"}",
+                                                )
+                                            } else {
+                                                x509Res.copy(
+                                                    elapsedMs = totalMs,
+                                                    isMtcCert = mtcRes.isMtcCert,
+                                                    leafSigAlgOid = mtcRes.leafSigAlgOid,
+                                                    fellBackToX509 = true,
+                                                    fallbackReason = reason,
+                                                )
+                                            }
                                         } else {
                                             mtcRes
                                         }
@@ -362,6 +532,12 @@ private fun MtcTestScreen(
                                 }
                             },
                             { res ->
+                                res.bootstrappedAnchors?.let { fresh ->
+                                    anchorCache.save(fresh)
+                                    cacheVersion++
+                                    bootstrapStatus =
+                                        "Fetched anchors from ${fresh.origin}/test-pki/ and verified MTC"
+                                }
                                 result = res
                                 loading = false
                             },
@@ -558,7 +734,7 @@ private fun ResultSection(res: FetchResult) {
                         DetailLine("Validity", m.validity)
                         DetailLine(
                             "Subtree",
-                            "[${m.subtreeStart}, ${m.subtreeEnd}) (${m.inclusionProofHashes} inclusion-hashes)",
+                            "[${m.subtreeStart}, ${m.subtreeEnd}) (${m.inclusionProofHashes} inclusion hashes)",
                         )
                         DetailLine("Subtree Hash", m.subtreeHash)
                         DetailLine("Leaf Hash", m.leafHash)
