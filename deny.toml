@@ -33,6 +33,10 @@ confidence-threshold = 0.9
 multiple-versions = "warn"
 # A wildcard version requirement (`*`) is refused: every dependency names its version.
 wildcards = "deny"
+# A path dependency without a version requirement passes in a crate that is not
+# published: test-httpserver and linux-client depend on this crate that way, and are
+# checked against this file. A wildcard on a registry dependency is still refused.
+allow-wildcard-paths = true
 # The provider fence: nettls deliberately picks the aws-lc-rs provider (post-quantum
 # hybrid key exchange), and this crate's tests use nettls as a dev-dependency, so aws-lc-rs
 # is the one provider in the tree. ring must never arrive through the back door — two providers and rustls

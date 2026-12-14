@@ -1,0 +1,62 @@
+# cargo-deny for windows-client — an audit of its dependency tree.
+# The rules are those of the repository root's deny.toml, with the exceptions this crate's
+# crypto provider and root store need, each with its reason below. It runs in CI
+# (`cargo deny check` in windows-client/): a vulnerable or wrongly licensed dependency
+# must break the build rather than be discovered later. The tree is checked with
+# every feature on.
+
+[graph]
+all-features = true
+
+[advisories]
+# The RustSec database: known vulnerabilities and maintenance advisories.
+yanked = "deny"
+# An unmaintained crate anywhere in the tree fails the check, not only a direct
+# dependency: cargo-deny's own default covers the direct ones alone.
+unmaintained = "all"
+# An advisory that a crate is unsound fails the check wherever the crate sits in the tree.
+unsound = "all"
+ignore = [
+    # paste is unmaintained and no fixed release exists. It is a build-time macro crate
+    # that arrives through rustls-rustcrypto, the crypto provider this crate uses.
+    { id = "RUSTSEC-2024-0436", reason = "paste: unmaintained, no fixed release; a build-time macro crate that arrives through rustls-rustcrypto" },
+]
+
+[licenses]
+# The crate is MIT OR Apache-2.0; the tree stays within the permissive norms.
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+exceptions = [
+    # webpki-roots holds Mozilla's CA root certificates, the roots this crate's X.509
+    # verifier trusts, and its licence is CDLA-Permissive-2.0 (Community Data License
+    # Agreement, Permissive). That licence is allowed for webpki-roots only.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
+]
+
+[bans]
+# A second version of a crate is reported.
+multiple-versions = "warn"
+# A wildcard version requirement (`*`) is refused: every dependency names its version.
+wildcards = "deny"
+# A path dependency without a version requirement passes in a crate that is not
+# published, as in the root. A wildcard on a registry dependency is still refused.
+allow-wildcard-paths = true
+# The provider fence: rustls-rustcrypto is the crypto provider of this crate, and ring is
+# banned so that it never arrives as a second one. rsa is not banned here, unlike in the
+# root: it is part of rustls-rustcrypto.
+deny = [{ name = "ring" }]
+
+[sources]
+# crates.io and nothing else: a dependency from any other registry or from a git
+# repository fails the check.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

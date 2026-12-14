@@ -1,8 +1,9 @@
 # Gitea Actions: Dependencies.
 #
 # The dependency audit: RustSec advisories, the licence allowlist, the ring ban and
-# the source check, as deny.toml sets them, with every feature on. It runs when the
-# manifest, the lock file, deny.toml or this workflow change, and once a week, so an
+# the source check, as the nearest deny.toml sets them, with every feature on, for the
+# root crate and for each of the four sub-projects. It runs when a manifest, a lock
+# file or a deny.toml of any of them changes, or this workflow, and once a week, so an
 # advisory published against an unchanged lock file is reported.
 #
 # The same steps as .github/workflows/deny.yml, in the same rust:1-trixie container;
@@ -17,6 +18,18 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "deny.toml"
+      - "test-httpserver/Cargo.toml"
+      - "test-httpserver/Cargo.lock"
+      - "test-httpserver/deny.toml"
+      - "linux-client/Cargo.toml"
+      - "linux-client/Cargo.lock"
+      - "linux-client/deny.toml"
+      - "windows-client/Cargo.toml"
+      - "windows-client/Cargo.lock"
+      - "windows-client/deny.toml"
+      - "android-test/rust-core/Cargo.toml"
+      - "android-test/rust-core/Cargo.lock"
+      - "android-test/rust-core/deny.toml"
       - ".github/workflows/deny.yml"
       - ".gitea/workflows/deny.yml"
   pull_request:
@@ -24,6 +37,18 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "deny.toml"
+      - "test-httpserver/Cargo.toml"
+      - "test-httpserver/Cargo.lock"
+      - "test-httpserver/deny.toml"
+      - "linux-client/Cargo.toml"
+      - "linux-client/Cargo.lock"
+      - "linux-client/deny.toml"
+      - "windows-client/Cargo.toml"
+      - "windows-client/Cargo.lock"
+      - "windows-client/deny.toml"
+      - "android-test/rust-core/Cargo.toml"
+      - "android-test/rust-core/Cargo.lock"
+      - "android-test/rust-core/deny.toml"
       - ".github/workflows/deny.yml"
       - ".gitea/workflows/deny.yml"
   schedule:
@@ -78,3 +103,18 @@ jobs:
 
       - name: cargo deny check
         run: cargo deny check
+
+      # The four sub-projects, each its own crate with its own lock file. Each is checked
+      # against the nearest deny.toml: the root's for test-httpserver and linux-client,
+      # their own for windows-client and android-test/rust-core.
+      - name: cargo deny check (test-httpserver)
+        run: cd test-httpserver && cargo deny check
+
+      - name: cargo deny check (linux-client)
+        run: cd linux-client && cargo deny check
+
+      - name: cargo deny check (windows-client)
+        run: cd windows-client && cargo deny check
+
+      - name: cargo deny check (android-test)
+        run: cd android-test/rust-core && cargo deny check

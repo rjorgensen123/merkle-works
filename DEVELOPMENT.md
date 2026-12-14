@@ -74,5 +74,8 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
 cargo deny check
 ```
 
-The same steps run in CI (`.github/workflows/`, mirrored in `.gitea/workflows/`). The suite
-needs no network and no live server: test material is constructed, never captured.
+The same steps run in CI (`.github/workflows/`, mirrored in `.gitea/workflows/`). CI also
+runs `cargo deny check` in each of the four sub-projects, `test-httpserver/`, `linux-client/`,
+`windows-client/` and `android-test/rust-core/`, against the nearest `deny.toml`: the root's
+for the first two, their own for the other two. The suite needs no network and no live
+server: test material is constructed, never captured.
