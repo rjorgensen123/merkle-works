@@ -177,8 +177,8 @@ Specification and ecosystem posts on Merkle Tree Certificates (MTC):
 
 ## Reviews
 
-Independent reviews, and what came of their findings, are recorded in
-[`docs/Reviews.md`](docs/Reviews.md).
+[`docs/Reviews.md`](docs/Reviews.md) lists who reviewed the repository, on which date and at
+which version. What the reviews led to is in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Author
 

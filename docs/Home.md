@@ -36,9 +36,9 @@ cosignatures — all primitives from `krypto`.
 - **Builds and verifies standalone MTC certificates** against a configured set of
   trusted cosigners and quorum.
 
-The guide is [`Usage.md`](Usage.md); the exact surface is in [`API.md`](API.md); independent
-reviews are recorded in [`Reviews.md`](Reviews.md); the design, the pinned draft revision and
-the threat model are in [`spec/`](../spec/).
+The guide is [`Usage.md`](Usage.md); the exact surface is in [`API.md`](API.md); who reviewed
+the repository, when and at which version, is listed in [`Reviews.md`](Reviews.md); the design,
+the pinned draft revision and the threat model are in [`spec/`](../spec/).
 
 ## What it does not do
 
