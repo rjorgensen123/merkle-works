@@ -11,8 +11,8 @@ description = "Release candidate, not ready for production. The Rust building bl
 repository = "https://github.com/rjorgensen123/merkle-works"
 documentation = "https://docs.rs/mtc-works"
 authors = ["Roger Jørgensen <rogerj@gmail.com>"]
-keywords = ["merkle", "mtc", "x509", "tls", "post-quantum"]
-categories = ["network-programming", "cryptography"]
+keywords = ["mtc", "merkle", "certificate", "x509", "post-quantum"]
+categories = ["cryptography", "network-programming", "authentication"]
 # What the published crate holds, named file by file, so a file committed for the repository
 # alone never ships: the code, the tests and the files they read, the contract and the
 # guide, and the licences. Each pattern starts with `/`, which ties it to the repository

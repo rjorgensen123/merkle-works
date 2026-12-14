@@ -7,6 +7,12 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- The crate's keywords on crates.io are `mtc`, `merkle`, `certificate`, `x509` and
+  `post-quantum`: `certificate` replaces `tls`. The category `authentication` joins
+  `cryptography` and `network-programming`.
+
 ## [0.2.0-rc1] — 2026-12-14
 
 ### Added
