@@ -24,7 +24,7 @@ cosignatures — all primitives from `krypto`.
   implements no cryptographic primitive of its own.
 - **X.509/DER parsing:** the crate's own minimal, strict DER reader (`src/der.rs`) —
   definite lengths, minimal length octets, no trailing bytes; `rustls-pki-types`
-  supplies only the `CertificateDer` hand-over type. TLS itself is not this crate's: `nettls` consumes this crate for MTC.
+  supplies only the `CertificateDer` hand-over type. TLS itself is not this crate's: a TLS stack such as `nettls` can take this crate in to serve or verify MTCs.
 
 ## What it does
 
@@ -43,7 +43,8 @@ the pinned draft revision and the threat model are in [`spec/`](../spec/).
 ## What it does not do
 
 - **It does not implement a cryptographic primitive.** Hash and signatures are `krypto`'s.
-- **It is not a TLS stack or an HTTP server.** `nettls` takes this crate in for MTC. The
+- **It is not a TLS stack or an HTTP server.** A TLS stack such as `nettls` can take this
+  crate in to serve or verify MTCs. The
   shipped `tests/` (distributed with the crate) demonstrate one — a simple server and a
   minimal client, all Rust, runnable via `cargo test`.
 - **It does not operate PKI infrastructure.** Issuance logs, cosigner operation, monitors and

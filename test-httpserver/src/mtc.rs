@@ -1,4 +1,4 @@
-#![allow(deprecated)] // krypto's P-256 helpers are deprecated in 0.10 but fine for a test leaf key
+#![allow(deprecated)] // krypto's P-256 helpers, for the test leaf key
 
 //! The demo CA and the demo PKI, built entirely with merkle-works. The CA has one CA cosigner
 //! (ML-DSA-65 via krypto) and one issuance log, kept in [`CA_DIR`]; each certificate it issues

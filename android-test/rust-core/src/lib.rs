@@ -438,9 +438,9 @@ fn verify_tls_handshake_sig_raw(
     }
 }
 
-/// Verifies an ML-DSA-65 handshake signature, which the crypto provider does not cover. It is
-/// accepted in TLS 1.3 only, and only from a certificate whose `SubjectPublicKeyInfo`
-/// algorithm is ML-DSA-65.
+/// Verifies an ML-DSA-65 handshake signature in the app's own code, with the `ml-dsa` crate;
+/// every other scheme goes to rustls. It is accepted in TLS 1.3 only, and only from a
+/// certificate whose `SubjectPublicKeyInfo` algorithm is ML-DSA-65.
 fn verify_mldsa65_handshake_sig(
     message: &[u8],
     dss: &DigitallySignedStruct,

@@ -8,8 +8,8 @@
 //! entries, inclusion and
 //! consistency proofs, the `MTCProof` wire structure carried in the X.509 `signatureValue`
 //! under `id-alg-mtcProof`, cosignatures over `CosignedSubtree`, and build/verify of
-//! standalone MTC certificates. It is not a TLS stack; a TLS stack such as `nettls` depends on
-//! this crate to speak MTC.
+//! standalone MTC certificates. It is not a TLS stack; a TLS stack such as `nettls` can take
+//! this crate in to serve or verify MTCs.
 //!
 //! The crate builds no cryptographic primitive of its own: SHA-256, ML-DSA signatures,
 //! randomness and encodings come from the `krypto` crate. DER/X.509 parsing is the

@@ -48,9 +48,9 @@ a subtree instead of a chain (MTC §2). Chrome's 2026 experiment with Cloudflare
 ### 2.2 The principle
 
 The Merkle-cert logic belongs in one small crate below the TLS layer, not spread through
-the TLS stack. `nettls` (and through it, servers and clients) gets MTC support by depending
-on this crate; the crate itself stays strictly on the MTC side. All cryptographic primitives
-— SHA-256, ML-DSA signatures, randomness, encodings — come from `krypto`; this crate
+the TLS stack. A TLS stack such as `nettls` (and through it, servers and clients) can take
+this crate in to serve or verify MTCs; the crate itself stays strictly on the MTC side.
+All cryptographic primitives — SHA-256, ML-DSA signatures, randomness, encodings — come from `krypto`; this crate
 implements no primitive of its own. X.509/DER parsing is not reinvented either: parsing
 is the crate's own minimal strict DER reader (src/der.rs); `rustls-pki-types` supplies only the `CertificateDer` type.
 

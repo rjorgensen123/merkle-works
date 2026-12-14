@@ -9,7 +9,7 @@ crate is and is not, is in **[Home](Home.md)**.
 merkle-works gives you one thing: **Merkle Tree Certificates (MTC) as a library** — the
 `draft-ietf-plants-merkle-tree-certs-09` wire formats (tree proofs, `MTCProof`,
 cosignatures) and certificate build/verify, with every primitive from `krypto`. A TLS stack
-such as `nettls` depends on this crate to speak MTC.
+such as `nettls` can take this crate in to serve or verify MTCs.
 
 Everything the library does, it does on request. It starts no threads, takes no initiative and
 logs nothing. The rhythm is yours.

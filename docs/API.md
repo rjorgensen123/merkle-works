@@ -11,11 +11,19 @@ appear in this file (enforced by a doc-guard test).
 
 The crate implements **draft-ietf-plants-merkle-tree-certs-09**: `DRAFT` names it.
 
+The line `Applies from version X.` under an entry's heading says that the item has had the
+shape shown since version X; `Applies from the next release; not released yet.` says that no
+release has it yet. A declaration in an entry that got its present shape in a later version
+ends with a comment that says `from version Y`, or `not released yet`, and a declaration
+without such a comment applies from its entry's version. Items are added and changed, and
+marked so; an item that is to be removed is first announced as such in earlier versions.
+
 ## Root exports
 
+The `pub use` lines re-export items that have their own entries, each with the version it
+applies from, in the module sections below.
+
 ```rust
-pub const DRAFT: &str = "draft-ietf-plants-merkle-tree-certs-09";
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use anchor::{TrustAnchorId, MAX_TRUST_ANCHOR_ID_BYTES};
 pub use cert::{build_standalone_cert, parse_mtc, verify_standalone_mtc, MtcCertParams, ParsedMtc, TrustedCosigner, TrustAnchors, VerifiedMtc, ID_ALG_MTC_PROOF_OID};
 pub use cosign::{sign_mldsa65, verify_mldsa65, CosignedSubtree, COSIGN_LABEL, OID_NAME_PREFIX};
@@ -25,32 +33,126 @@ pub use proof::{Cosignature, MtcProof, MAX_SUBTREE_INDEX};
 pub use tree::{covering_subtrees, empty_tree_hash, evaluate_inclusion, is_valid_subtree, leaf_hash, node_hash, verify_consistency, verify_subtree_consistency, Hash, MerkleTree};
 ```
 
+### `DRAFT`
+
+Applies from version 0.1.0.
+
+```rust
+pub const DRAFT: &str = "draft-ietf-plants-merkle-tree-certs-09";
+```
+
+### `VERSION`
+
+Applies from version 0.1.0-rc1.
+
+```rust
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+```
+
 ## anchor — trust anchor IDs
+
+### `MAX_TRUST_ANCHOR_ID_BYTES`
+
+Applies from version 0.1.0.
 
 ```rust
 pub const MAX_TRUST_ANCHOR_ID_BYTES: usize = 32;
+```
+
+### `TrustAnchorId`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct TrustAnchorId;
 impl TrustAnchorId {
     pub fn from_binary(bytes: &[u8]) -> Result<Self, MtcError>;
     pub fn from_oid_dotted(text: &str) -> Result<Self, MtcError>;
     pub fn as_bytes(&self) -> &[u8];
     pub fn to_oid_dotted(&self) -> String;
-    pub fn to_name_der(&self) -> Vec<u8>; // the ID as a PKIX Name (draft-ietf-tls-trust-anchor-ids §4.1)
+    pub fn to_name_der(&self) -> Vec<u8>; // the ID as a PKIX Name (draft-ietf-tls-trust-anchor-ids §4.1); not released yet
 }
 ```
 
 ## tree — the Merkle tree over log entries
 
+### `Hash`
+
+Applies from version 0.1.0.
+
 ```rust
 pub type Hash = [u8; 32];
+```
+
+### `empty_tree_hash`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn empty_tree_hash() -> Hash;
+```
+
+### `leaf_hash`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn leaf_hash(entry: &[u8]) -> Hash;
+```
+
+### `node_hash`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn node_hash(left: &Hash, right: &Hash) -> Hash;
+```
+
+### `is_valid_subtree`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn is_valid_subtree(start: u64, end: u64, n: u64) -> bool;
+```
+
+### `evaluate_inclusion`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn evaluate_inclusion(entry_hash: &Hash, index: u64, start: u64, end: u64, proof: &[Hash]) -> Result<Hash, MtcError>;
+```
+
+### `verify_subtree_consistency`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn verify_subtree_consistency(start: u64, end: u64, n: u64, subtree_hash: &Hash, root_hash: &Hash, proof: &[Hash]) -> Result<(), MtcError>;
+```
+
+### `verify_consistency`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn verify_consistency(m: u64, hash_m: &Hash, n: u64, hash_n: &Hash, proof: &[Hash]) -> Result<(), MtcError>;
+```
+
+### `covering_subtrees`
+
+Applies from version 0.1.4-rc1.
+
+```rust
 pub fn covering_subtrees(start: u64, end: u64) -> [(u64, u64); 2];
+```
+
+### `MerkleTree`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct MerkleTree;
 impl MerkleTree {
     pub fn new() -> Self;
@@ -64,12 +166,30 @@ impl MerkleTree {
 
 ## entry — issuance-log entries
 
+### `MtcLogEntryType`
+
+Applies from version 0.1.0.
+
 ```rust
 pub enum MtcLogEntryType { Null, TbsCert }
+```
+
+### `MtcLogEntryExtension`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct MtcLogEntryExtension {
     pub extension_type: u16,
     pub extension_data: Vec<u8>,
 }
+```
+
+### `MtcLogEntry`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct MtcLogEntry {
     pub extensions: Vec<MtcLogEntryExtension>,
     pub entry_type: MtcLogEntryType,
@@ -79,6 +199,13 @@ impl MtcLogEntry {
     pub fn encode(&self) -> Result<Vec<u8>, MtcError>;
     pub fn decode(bytes: &[u8]) -> Result<Self, MtcError>;
 }
+```
+
+### `TbsCertificateLogEntry`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct TbsCertificateLogEntry {
     pub version: Option<Vec<u8>>,
     pub issuer: Vec<u8>,
@@ -98,9 +225,27 @@ impl TbsCertificateLogEntry {
 
 ## cosign — cosignatures over subtrees
 
+### `COSIGN_LABEL`
+
+Applies from version 0.1.0.
+
 ```rust
 pub const COSIGN_LABEL: &[u8; 12] = b"subtree/v1\n\0";
+```
+
+### `OID_NAME_PREFIX`
+
+Applies from version 0.1.0.
+
+```rust
 pub const OID_NAME_PREFIX: &[u8] = b"oid/1.3.6.1.4.1.";
+```
+
+### `CosignedSubtree`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct CosignedSubtree {
     pub cosigner_name: Vec<u8>,
     pub timestamp: u64,
@@ -110,21 +255,60 @@ pub struct CosignedSubtree {
     pub subtree_hash: Hash,
 }
 impl CosignedSubtree {
-    pub fn encode(&self) -> Result<Vec<u8>, MtcError>; // fails if a name is empty or > 255 bytes
+    pub fn encode(&self) -> Result<Vec<u8>, MtcError>; // fails if a name is empty or > 255 bytes; from version 0.1.4-rc1
 }
+```
+
+### `oid_name`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn oid_name(id: &TrustAnchorId) -> Vec<u8>;
+```
+
+### `sign_mldsa65`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn sign_mldsa65(private_key: &krypto::SecretBuf, subtree: &CosignedSubtree) -> Result<Vec<u8>, MtcError>;
+```
+
+### `verify_mldsa65`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn verify_mldsa65(public_key: &[u8], subtree: &CosignedSubtree, signature: &[u8]) -> Result<(), MtcError>;
 ```
 
 ## proof — the MTCProof wire structure
 
+### `MAX_SUBTREE_INDEX`
+
+Applies from version 0.1.0.
+
 ```rust
 pub const MAX_SUBTREE_INDEX: u64 = (1 << 48) - 1;
+```
+
+### `Cosignature`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct Cosignature {
     pub cosigner_id: TrustAnchorId,
     pub signature: Vec<u8>,
 }
+```
+
+### `MtcProof`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct MtcProof {
     pub extensions: Vec<u8>,
     pub start: u64,
@@ -140,6 +324,10 @@ impl MtcProof {
 
 ## error — the one error type
 
+### `MtcError`
+
+Applies from version 0.1.0.
+
 ```rust
 pub enum MtcError {
     Malformed,
@@ -149,16 +337,20 @@ pub enum MtcError {
     QuorumNotMet,
     InvalidCertificate,
     InvalidAnchor,
-    InvalidConfig,
-    SigningFailed,
+    InvalidConfig, // from version 0.1.4-rc1
+    SigningFailed, // from version 0.1.4-rc1
 }
 ```
 
 ## Features
 
+Applies from version 0.1.0-rc1.
+
 0.1.4-rc1 has no cargo features.
 
 ## Logging
+
+Applies from version 0.1.0-rc1.
 
 0.1.4-rc1 emits no log events.
 
@@ -167,8 +359,19 @@ pub enum MtcError {
 
 ## cert — standalone MTC certificates
 
+### `ID_ALG_MTC_PROOF_OID`
+
+Applies from version 0.1.0.
+
 ```rust
 pub const ID_ALG_MTC_PROOF_OID: &str = "1.3.6.1.5.5.7.6.67";
+```
+
+### `MtcCertParams`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct MtcCertParams {
     pub log_number: u16,
     pub index: u64,
@@ -183,7 +386,21 @@ pub struct MtcCertParams {
     pub inclusion_proof: Vec<u8>,
     pub cosignatures: Vec<Cosignature>,
 }
+```
+
+### `build_standalone_cert`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn build_standalone_cert(params: &MtcCertParams) -> Result<CertificateDer<'static>, MtcError>;
+```
+
+### `ParsedMtc`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct ParsedMtc {
     pub version: Option<Vec<u8>>,
     pub serial: u64,
@@ -192,15 +409,36 @@ pub struct ParsedMtc {
     pub subject_der: Vec<u8>,
     pub spki_der: Vec<u8>,
     pub extensions_der: Option<Vec<u8>>,
-    pub issuer_unique_id: Option<Vec<u8>>,
-    pub subject_unique_id: Option<Vec<u8>>,
+    pub issuer_unique_id: Option<Vec<u8>>, // from version 0.1.4-rc1
+    pub subject_unique_id: Option<Vec<u8>>, // from version 0.1.4-rc1
     pub proof: MtcProof,
 }
+```
+
+### `parse_mtc`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn parse_mtc(cert_der: &[u8]) -> Result<ParsedMtc, MtcError>;
+```
+
+### `TrustedCosigner`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct TrustedCosigner {
     pub id: TrustAnchorId,
     pub public_key: Vec<u8>,
 }
+```
+
+### `TrustAnchors`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct TrustAnchors {
     pub log_id: TrustAnchorId,
     pub cosigners: Vec<TrustedCosigner>,
@@ -209,6 +447,13 @@ pub struct TrustAnchors {
 impl TrustAnchors {
     pub fn new(log_id: TrustAnchorId, cosigners: Vec<TrustedCosigner>, quorum: usize) -> Result<Self, MtcError>;
 }
+```
+
+### `VerifiedMtc`
+
+Applies from version 0.1.0.
+
+```rust
 pub struct VerifiedMtc {
     pub subject_der: Vec<u8>,
     pub spki_der: Vec<u8>,
@@ -216,6 +461,13 @@ pub struct VerifiedMtc {
     pub log_number: u16,
     pub index: u64,
 }
+```
+
+### `verify_standalone_mtc`
+
+Applies from version 0.1.0.
+
+```rust
 pub fn verify_standalone_mtc(cert_der: &[u8], anchors: &TrustAnchors) -> Result<VerifiedMtc, MtcError>;
 // Note: replaces only the signature-verification part of X.509 path validation (draft
 // §7.2) — the relying party must still check expiry and bind the subject name.

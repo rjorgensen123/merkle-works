@@ -101,8 +101,9 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
   failed check gives the rustls error. Before, the Rust core dropped the algorithm of the
   `SubjectPublicKeyInfo`, tried the key bytes with every algorithm the crypto provider maps
   to the scheme (for ECDSA, both curves), and accepted RSA PKCS#1 signatures in TLS 1.3,
-  which TLS 1.3 does not allow. An ML-DSA-65 signature (scheme `0x0905`), which the
-  provider does not cover, is accepted only in TLS 1.3 and only when the
+  which TLS 1.3 does not allow. An ML-DSA-65 signature (scheme `0x0905`) is verified by
+  the app's own code with the `ml-dsa` crate, and every other scheme goes to rustls; the
+  ML-DSA-65 signature is accepted only in TLS 1.3 and only when the
   `SubjectPublicKeyInfo` algorithm is ML-DSA-65. The scheme is also recognised as rustls decodes it from the handshake
   (`0x0905`): before, the Rust core compared it with a value that a decoded scheme never
   equalled, so an ML-DSA-65 handshake signature was always rejected.

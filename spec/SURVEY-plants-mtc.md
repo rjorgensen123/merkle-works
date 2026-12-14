@@ -128,18 +128,17 @@ Existing implementations, and how merkle-works differs from each:
 
 | Project | What it is | Overlap with us | Difference |
 |---|---|---|---|
-| PLANTS WG repo (github.com/ietf-plants-wg/merkle-tree-certs) | Go reference implementation; test vectors in draft appendix C and `demo/` | Test vectors we reuse for our tests | Not Rust; we implement in Rust against the same vectors |
-| `mtcs` (canokeys, crates.io, v0.3.1) | Rust, relying-party side only: parse/verify/generate MTC, draft plants-07 | Verification role | Own crypto deps (ml-dsa, p256, sha2 — not `krypto`); no issuance side; pinned to plants-07; not wired into `nettls` |
-| `mtc-core` (atoranzo, GitHub) | Rust CA core: issuance log, subtree proofs, ML-DSA cosignatures, verifier; plants-06; "not audited" | Issuance + verification | Unaudited; plants-06; not `krypto`-based; not `nettls`-integrated |
-| `synta-mtc` (crates.io, v0.5.x) | Rust: disk-backed tree storage, ASN.1 types, validation | Tree/storage | synta ecosystem; no cosignature/TLS story |
-| rustls/webpki upstream | trust_anchors extension (draft-ietf-tls-trust-anchor-ids-06) in rustls client+server (PR #3376); experimental MTC verification in webpki (PR #547); tracked in rustls issue #3079; example custom `ServerCertVerifier` in arkavo-org/certificate-authority | Client-side MTC verification may land upstream | Experimental and moves with the draft; our crate stays the self-contained, `krypto`-based building block pinned to plants-09 that `nettls` consumes; reassess when upstream ships stable MTC |
-| `krypto`, `nettls` (this family) | No MTC code today (verified in their sources) | The consumer | `nettls` will depend on this crate to present/verify MTC |
+| PLANTS WG repo (github.com/ietf-plants-wg/merkle-tree-certs) | Go reference implementation; test vectors in draft appendix C and `demo/` | Test vectors we reuse for our tests | This crate is Rust, and its tests use the same vectors |
+| `mtcs` (canokeys, crates.io, v0.3.1) | Rust: parse/verify/generate MTC, draft plants-07 | Verification role | This crate is built on `krypto`, pinned to plants-09, and has an issuance side for its test CA |
+| `mtc-core` (atoranzo, GitHub) | Rust CA core: issuance log, subtree proofs, ML-DSA cosignatures, verifier; plants-06 | Issuance + verification | This crate is built on `krypto` and pinned to plants-09 |
+| `synta-mtc` (crates.io, v0.5.x) | Rust, in the synta ecosystem: disk-backed tree storage, ASN.1 types, validation | Tree/storage | This crate is built on `krypto`, pinned to plants-09, and covers cosignatures and the `MTCProof` |
+| rustls/webpki upstream | trust_anchors extension (draft-ietf-tls-trust-anchor-ids-06) in rustls client+server (PR #3376); MTC verification in webpki (PR #547); tracked in rustls issue #3079; example custom `ServerCertVerifier` in arkavo-org/certificate-authority | Client-side MTC verification | This crate is the self-contained MTC building block on `krypto`, pinned to plants-09, which a TLS stack such as `nettls` can take in to serve or verify MTCs |
+| `krypto`, `nettls` | Rust: `krypto` supplies this crate's cryptographic primitives; `nettls` is a TLS stack, which this crate's tests use | A TLS stack such as `nettls` can take this crate in to serve or verify MTCs | This crate holds the MTC logic, below the TLS layer, on `krypto` |
 
 Conclusion: not wasted work, provided the crate stays what it is scoped as in SPEC.md — the
-`nettls`-consumable MTC building block on `krypto`, pinned to the current WG revision, with an
-issuance side for our own test CA, and with tests that include the WG test vectors. The overlap to watch is
-upstream rustls/webpki verification; the overlap to ignore is the unaudited plants-06/07
-crates.
+MTC building block on `krypto` that a TLS stack such as `nettls` can take in to serve or
+verify MTCs, pinned to the current WG revision, with an issuance side for our own test CA,
+and with tests that include the WG test vectors.
 
 ## 11. Sources
 

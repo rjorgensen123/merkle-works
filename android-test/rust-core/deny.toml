@@ -17,9 +17,9 @@ unmaintained = "all"
 # An advisory that a crate is unsound fails the check wherever the crate sits in the tree.
 unsound = "all"
 ignore = [
-    # paste is unmaintained and no fixed release exists. It is a build-time macro crate
-    # that arrives through rustls-rustcrypto, the crypto provider this crate uses.
-    { id = "RUSTSEC-2024-0436", reason = "paste: unmaintained, no fixed release; a build-time macro crate that arrives through rustls-rustcrypto" },
+    # paste is a procedural macro crate, used at build time only. It arrives through
+    # rustls-rustcrypto, the crypto provider this crate uses.
+    { id = "RUSTSEC-2024-0436", reason = "paste: a procedural macro crate, used at build time only, that arrives through rustls-rustcrypto" },
 ]
 
 [licenses]

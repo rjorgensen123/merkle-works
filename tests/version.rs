@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Version guard. The version lives in ONE place, `Cargo.toml`, and the code
 //! derives it from there (`VERSION` is `env!("CARGO_PKG_VERSION")`). What is checked
-//! here is that the changelog has an entry for the version being built; the places
-//! where a document states the version by hand are held by `tests/repository.rs`.
+//! here is that the changelog has an entry for the version being built; of the places
+//! where a document states the version by hand, `tests/repository.rs` holds the one in
+//! `SECURITY.md`.
 
 #[test]
 fn changelog_has_an_entry_for_the_current_version() {

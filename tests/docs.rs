@@ -9,6 +9,10 @@
 //! - The root re-exports, each enum's variants, each struct's public fields and the log
 //!   events are the same in the sources and in `docs/API.md`, both ways; every feature is
 //!   named.
+//! - In the module sections of `docs/API.md` every code block sits under a `### ` entry
+//!   heading, and every entry has exactly one line `Applies from version X.` or
+//!   `Applies from the next release; not released yet.` before its code block. Every version
+//!   such a line or a code comment `from version Y` names has a section in `CHANGELOG.md`.
 //!
 //! A surface change that skips the contract, or a contract that promises something the
 //! code does not have, fails `cargo test`.
@@ -16,6 +20,9 @@
 use std::collections::BTreeSet;
 use std::fs;
 
+/// The source files whose `pub` items are the crate's public surface: the crate root and its
+/// public modules. `der.rs` is a private module (`mod der;`), so its `pub` items are not part
+/// of the surface, and it is not listed.
 const SOURCES: &[&str] = &[
     "lib.rs",
     "anchor.rs",
@@ -606,5 +613,233 @@ fn every_signature_matches_the_contract() {
     assert!(
         missing.is_empty() && extra.is_empty(),
         "signatures differ:\nin the code only {missing:#?}\nin docs/API.md only {extra:#?}"
+    );
+}
+
+/// What the line under an entry heading says about the version the entry applies from.
+#[derive(Debug, PartialEq)]
+enum Applies<'a> {
+    /// `Applies from version X.`
+    Version(&'a str),
+    /// `Applies from the next release; not released yet.`
+    NotReleased,
+    /// A line that begins with `Applies from` but has neither form.
+    Malformed,
+}
+
+/// Whether `text` has the shape of a version: ASCII letters, digits, `.` and `-`, not empty.
+fn is_version(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+/// What `line` says as an applies-from line, or `None` when it does not begin with
+/// `Applies from`.
+fn applies_from(line: &str) -> Option<Applies<'_>> {
+    let line = line.trim();
+    if !line.starts_with("Applies from") {
+        return None;
+    }
+    if line == "Applies from the next release; not released yet." {
+        return Some(Applies::NotReleased);
+    }
+    Some(
+        line.strip_prefix("Applies from version ")
+            .and_then(|rest| rest.strip_suffix('.'))
+            .filter(|version| is_version(version))
+            .map_or(Applies::Malformed, Applies::Version),
+    )
+}
+
+/// The module sections of `docs/API.md`: each `## ` heading whose first word names a public
+/// module in `SOURCES`, with the lines up to the next `## ` heading.
+fn module_sections(api: &str) -> Vec<(&str, Vec<&str>)> {
+    let modules: Vec<&str> = SOURCES
+        .iter()
+        .filter_map(|file| file.strip_suffix(".rs"))
+        .filter(|module| *module != "lib")
+        .collect();
+    let mut sections = Vec::new();
+    let mut current: Option<(&str, Vec<&str>)> = None;
+    for line in api.lines() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            sections.extend(current.take());
+            let module = heading.split_whitespace().next().unwrap_or("");
+            current = modules.contains(&module).then(|| (heading, Vec::new()));
+        } else if let Some((_, lines)) = current.as_mut() {
+            lines.push(line);
+        }
+    }
+    sections.extend(current);
+    sections
+}
+
+/// The number of `### ` entries in the lines of one module section, and what is wrong with
+/// them: a code block before the first entry heading, an applies-from line in neither form,
+/// an entry without a code block, or an entry without exactly one applies-from line before
+/// its code block.
+fn entry_problems(section: &str, lines: &[&str]) -> (usize, Vec<String>) {
+    let mut problems = Vec::new();
+    let mut entries: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut in_code = false;
+    for line in lines {
+        if let Some(heading) = line.strip_prefix("### ") {
+            entries.push((heading, Vec::new()));
+        } else if let Some((_, body)) = entries.last_mut() {
+            body.push(line);
+        } else if line.trim_start().starts_with("```") {
+            if !in_code {
+                problems.push(format!("«{section}»: a code block before the first entry"));
+            }
+            in_code = !in_code;
+        }
+    }
+    for (heading, body) in &entries {
+        let mut in_code = false;
+        let mut blocks = 0;
+        let (mut before, mut after) = (0, 0);
+        for line in body {
+            if line.trim_start().starts_with("```") {
+                blocks += usize::from(!in_code);
+                in_code = !in_code;
+                continue;
+            }
+            if in_code {
+                continue;
+            }
+            match applies_from(line) {
+                Some(Applies::Malformed) => problems.push(format!(
+                    "«{section}» {heading}: an applies-from line in neither form: {line}"
+                )),
+                Some(_) if blocks == 0 => before += 1,
+                Some(_) => after += 1,
+                None => {}
+            }
+        }
+        if blocks == 0 {
+            problems.push(format!("«{section}» {heading}: no code block"));
+        }
+        if before != 1 || after != 0 {
+            problems.push(format!(
+                "«{section}» {heading}: {before} applies-from lines before its code block and \
+                 {after} after it, where exactly one before it belongs"
+            ));
+        }
+    }
+    (entries.len(), problems)
+}
+
+/// In the module sections of `docs/API.md`, every code block sits under a `### ` entry
+/// heading, and every entry has exactly one line `Applies from version X.` or
+/// `Applies from the next release; not released yet.` before its code block.
+#[test]
+fn every_entry_in_a_module_section_says_from_which_version_it_applies() {
+    // Positive control: the reader finds both entries of a sample section, one in each form.
+    let sample = "\n### `A`\n\nApplies from version 1.0.0.\n\n```rust\npub const A: u8 = 1;\n```\n\
+                  \n### `b`\n\nApplies from the next release; not released yet.\n\n```rust\n\
+                  pub fn b();\n```\n";
+    let lines: Vec<&str> = sample.lines().collect();
+    let (count, problems) = entry_problems("sample", &lines);
+    assert!(
+        count == 2 && problems.is_empty(),
+        "the reader did not read the sample section: {count} entries, {problems:?}"
+    );
+    let api = read("docs/API.md");
+    let sections = module_sections(&api);
+    assert!(
+        !sections.is_empty(),
+        "no module sections found in docs/API.md"
+    );
+    let mut entries = 0;
+    let mut problems = Vec::new();
+    for (section, lines) in &sections {
+        let (count, found) = entry_problems(section, lines);
+        entries += count;
+        problems.extend(found);
+    }
+    assert!(
+        entries > 0,
+        "no entries found in the module sections of docs/API.md"
+    );
+    assert!(
+        problems.is_empty(),
+        "docs/API.md: entries without their version line:\n{}",
+        problems.join("\n")
+    );
+}
+
+/// The versions that have a `## [X]` section in a changelog, `[Unreleased]` aside.
+fn released_versions(changelog: &str) -> BTreeSet<String> {
+    changelog
+        .lines()
+        .filter_map(|line| line.strip_prefix("## [")?.split_once(']'))
+        .map(|(version, _)| version.to_string())
+        .filter(|version| version != "Unreleased")
+        .collect()
+}
+
+/// Every version a contract text names, with its line number: in an `Applies from version X.`
+/// line, and in a comment in a code block that says `from version Y`.
+fn named_versions(api: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    for (number, line) in api.lines().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            let Some(comment) = line.find("//").map(|at| &line[at..]) else {
+                continue;
+            };
+            let marker = "from version ";
+            for (at, _) in comment.match_indices(marker) {
+                let version: String = comment[at + marker.len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+                    .collect();
+                out.push((number + 1, version.trim_end_matches('.').to_string()));
+            }
+        } else if let Some(Applies::Version(version)) = applies_from(line) {
+            out.push((number + 1, version.to_string()));
+        }
+    }
+    out
+}
+
+/// Every version `docs/API.md` names, in an `Applies from version X.` line or a code comment
+/// that says `from version Y`, has a `## [X]` section in `CHANGELOG.md`. The not-released
+/// forms name no version.
+#[test]
+fn every_version_the_contract_names_has_a_changelog_section() {
+    // Positive controls: the readers find the sample versions, and the not-released forms
+    // name none.
+    let control = released_versions("## [Unreleased]\n\n## [1.1.0-rc1] — date\n\n## [1.0.0]\n");
+    assert!(
+        control == BTreeSet::from(["1.0.0".to_string(), "1.1.0-rc1".to_string()]),
+        "the changelog reader did not collect {control:?}"
+    );
+    let sample = "Applies from version 1.0.0.\n\n```rust\npub enum E {\n    A, // from version \
+                  1.1.0-rc1\n    B, // not released yet\n}\n```\n\nApplies from the next release; \
+                  not released yet.\n";
+    let control: Vec<String> = named_versions(sample).into_iter().map(|(_, v)| v).collect();
+    assert!(
+        control == ["1.0.0", "1.1.0-rc1"],
+        "the contract reader did not collect {control:?}"
+    );
+    let releases = released_versions(&read("CHANGELOG.md"));
+    let named = named_versions(&read("docs/API.md"));
+    assert!(!named.is_empty(), "no versions found in docs/API.md");
+    let unknown: Vec<String> = named
+        .iter()
+        .filter(|(_, version)| !releases.contains(version))
+        .map(|(number, version)| format!("docs/API.md:{number}: {version}"))
+        .collect();
+    assert!(
+        unknown.is_empty(),
+        "docs/API.md names versions that have no section in CHANGELOG.md: {unknown:?}; \
+         the sections are {releases:?}"
     );
 }

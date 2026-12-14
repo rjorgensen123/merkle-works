@@ -7,7 +7,7 @@
 //! TLS comes from `nettls` (dev-dependency, which re-exports `rustls` and installs the crypto
 //! provider); the MTC comes entirely from this crate plus `krypto` for the keys.
 
-#![allow(deprecated)] // krypto's P-256 helpers are deprecated in 0.10 but fine for a test leaf key
+#![allow(deprecated)] // krypto's P-256 helpers, for the test leaf key
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};

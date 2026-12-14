@@ -81,12 +81,28 @@ semantic versioning.
   version requirement pass in a crate that is not published, which `test-httpserver` and
   `linux-client` need. `windows-client` and `android-test/rust-core` get their own
   `deny.toml` with the root's rules, except that `rsa` is allowed and RUSTSEC-2024-0436
-  (`paste`, unmaintained) is ignored, both because they arrive through the
+  (an advisory about `paste`) is ignored, both because they arrive through the
   `rustls-rustcrypto` provider. `windows-client` also allows CDLA-Permissive-2.0 for
   `webpki-roots` only.
 - `docs/Reviews.md` is a list of who reviewed the repository, on which date and at which
   version: the program, the model and the version reviewed. The findings and fixes of the
   0.1.3-rc1 review round, which the page also listed, are in this changelog under 0.1.4-rc1.
+- The documents and comments no longer state the status of other crates and projects: not
+  their maturity, audit state or maintenance, what they can or cannot do, or their plans;
+  and they no longer call this crate part of a family with other crates. They describe the
+  relation to `nettls` as a purpose: a TLS stack such as `nettls` can take this crate in to
+  serve or verify MTCs. The related-work table in `spec/SURVEY-plants-mtc.md` says what
+  each project is, and what this crate is and does.
+- `docs/API.md` says from which version each part of the public surface applies. Every
+  public item in the module sections, and the constants `DRAFT` and `VERSION`, is an entry
+  with its own heading. The line `Applies from version X.` under the heading names the
+  version since which the item has had the shape shown, and `Applies from the next release;
+  not released yet.` says that no release has it; a declaration that got its present shape
+  in a later version than its entry ends with a comment that says `from version Y`, or
+  `not released yet`.
+  `tests/docs.rs` requires the form: in the module sections every code block sits under an
+  entry heading with exactly one such line before it, and every version the document names
+  has a section in this changelog.
 
 ### Fixed
 

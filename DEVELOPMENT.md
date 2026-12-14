@@ -57,8 +57,8 @@ android-test/         its own project: an Android test app with a Rust core
   primitive of its own.
 - `nettls = "=0.12.0-rc3"` — a dev-dependency: the tests use it for TLS; the crate itself
   does not depend on nettls. nettls pins the same krypto release, so the tree holds one krypto.
-- Both are exact pins, because a release candidate may still change; krypto's types are part
-  of this crate's API. Both come from crates.io as published — no `path`, no `registry` — so
+- Both are exact pins; krypto's types are part of this crate's API, so its release is held
+  exactly. Both come from crates.io as published — no `path`, no `registry` — so
   `deny.toml` refuses any other source.
 
 ## Tests and gates

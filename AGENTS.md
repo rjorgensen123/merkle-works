@@ -39,8 +39,8 @@ done, delete **only that directory**. If you built with cargo, set `CARGO_TARGET
 - Write status into the repository. Code, comments, docs, README, CHANGELOG and commit messages
   say what the code does and what changed and why — never "tested", "passing", "pending",
   "remains", "not yet verified against …".
-- Refer to anything outside this repository in anything that is committed, except to the sibling
-  crates this crate builds on — `krypto` and `nettls` — where the reference is relevant. This
+- Refer to anything outside this repository in anything that is committed, except to `krypto`
+  and `nettls`, where the reference is relevant. This
   repository becomes public: no references to private working material (case systems, sibling
   scratch projects) and no sensitive information in anything committed here.
 

@@ -40,23 +40,20 @@ publish = ["crates-io"]
 name = "merkle_works"
 
 [dependencies]
-# Each dependency names, as its lowest version, the release Cargo.lock holds. Both are
-# pre-releases, and their next release may change the API this crate re-uses: `=` holds
-# each to exactly that release.
+# krypto and nettls are exact pins: `=` holds each to exactly the release Cargo.lock
+# holds, so a new release is taken in deliberately.
 #
 # krypto: the crate builds no cryptographic primitive of its own. Hashing, signatures,
-# AEAD, key agreement, encodings and random bytes all come from krypto, at the newest
-# release candidate on crates.io. It comes from crates.io, as published: no `path`, so
-# no build depends on a local checkout, and no `registry`, so the packaged crate names no
-# other source.
+# AEAD, key agreement, encodings and random bytes all come from krypto. It comes from
+# crates.io, as published: no `path`, so no build depends on a local checkout, and no
+# `registry`, so the packaged crate names no other source.
 krypto = "=0.10.0-rc4"
 # The DER type the X.509 certificates are handed over in, so a TLS stack (rustls via
 # nettls) can present them without re-encoding. Same pin nettls uses.
 rustls-pki-types = "1.15.1"
-# nettls consumes this crate for MTC — the dependency runs the other way, so the crate
-# itself does not depend on nettls. The pinned nettls = "=0.12.0-rc3" (newest release
-# candidate on crates.io) is a dev-dependency: the shipped demonstration tests use it for
-# TLS, and the test projects do too.
+# A TLS stack such as nettls can take this crate in to serve or verify MTCs. The crate
+# itself does not depend on nettls. The pinned nettls = "=0.12.0-rc3" is a
+# dev-dependency: the shipped demonstration tests use it for TLS.
 
 [dev-dependencies]
 nettls = "=0.12.0-rc3"
