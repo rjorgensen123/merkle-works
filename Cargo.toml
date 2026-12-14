@@ -15,21 +15,23 @@ keywords = ["merkle", "mtc", "x509", "tls", "post-quantum"]
 categories = ["network-programming", "cryptography"]
 # What the published crate holds, named file by file, so a file committed for the repository
 # alone never ships: the code, the tests and the files they read, the contract and the
-# guide, and the licences.
+# guide, and the licences. Each pattern starts with `/`, which ties it to the repository
+# root: without it a name such as `README.md` also matches the file of that name in a
+# sub-directory.
 include = [
-    "src/**",
-    "tests/**",
-    "test-pki/**",
-    "docs/API.md",
-    "docs/Usage.md",
-    "README.md",
-    "CHANGELOG.md",
-    "SECURITY.md",
-    "THIRD_PARTY_LICENSES.md",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
-    "Cargo.toml",
-    "Cargo.lock",
+    "/src/**",
+    "/tests/**",
+    "/test-pki/**",
+    "/docs/API.md",
+    "/docs/Usage.md",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/SECURITY.md",
+    "/THIRD_PARTY_LICENSES.md",
+    "/LICENSE-MIT",
+    "/LICENSE-APACHE",
+    "/Cargo.toml",
+    "/Cargo.lock",
 ]
 # The crate is published on crates.io, and only there: the list refuses any other
 # destination outright.

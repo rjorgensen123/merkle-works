@@ -164,6 +164,11 @@ semantic versioning.
 
 ### Fixed
 
+- The published crate no longer holds `android-test/README.md`, `android-test/CHANGELOG.md`,
+  `android-test/test-pki/README.md` and `spec/README.md`. The `include` patterns in
+  `Cargo.toml` were not tied to the repository root, so `README.md`, `CHANGELOG.md` and
+  `test-pki/**` also matched files of those names in sub-directories.
+
 - `parse_mtc` and `verify_standalone_mtc` accept the `signatureAlgorithm` and the
   TBSCertificate `signature` only when each is exactly the DER of `id-alg-mtcProof` with
   parameters omitted, compared byte for byte. Any other well-formed field is
