@@ -10,19 +10,42 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
 
 ### Changed
 
+- A network fetch that verifies a server's MTC verifies it against the trust anchors
+  bundled with the app at build time (`test-pki/anchors.txt` and
+  `test-pki/cosigner-pub.der`), with the log ID, cosigner ID and quorum overrides applied,
+  and no fetch obtains trust anchors from a server: draft-ietf-plants-merkle-tree-certs-09,
+  §7.1, has a relying party configured with the CA's ID and with the CA cosigner as a pair
+  of cosigner ID and public key, and does not describe a relying party obtaining them from
+  the server it authenticates. Before, a server that presented an MTC served
+  `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` itself, over a connection whose
+  certificate was not checked, the app verified that server against them and stored them
+  per origin, and later fetches used the stored anchors. The certificate probe still
+  decides between MTC and X.509 for the Auto mode. The `bootstrapAnchors` JNI function
+  stays exported and returns a result that is not `ok`, with an error that says it is
+  retired; the request field `allow_test_pki_bootstrap` and the anchors from the app's
+  cache are ignored, and a result no longer carries `bootstrappedAnchors`. An inspect-only
+  fetch never verifies against trust anchors; before, it verified against the anchors
+  stored for the origin when there were any. The button that fetched anchors, the switch
+  that allowed the fetch and the card of stored anchors with its clear button are removed
+  from the app; a line in their place, and the Trust Anchors detail of a result, say that
+  the anchors are bundled with the app at build time. Testing against another CA means
+  replacing the files in `test-pki/` and building again.
+- The app's user interface is in English: the labels, buttons, mode descriptions, result
+  titles and details were in Norwegian. The two strict modes are labelled **MTC only** and
+  **X.509 only**.
 - Once a server's MTC has verified against the trust anchors, the verifier also checks that
   the subject CN equals the server name (SNI) without regard to ASCII case, and that the
   current time lies between notBefore and notAfter, both inclusive; a certificate that fails
   either check is rejected with an error naming the check and, when the certificate field
   could be read, the values. Before, any certificate from the same log and cosigners was
   accepted for any host, also an expired one, when the peer held its key.
-- `timeout_secs` is now a time limit for each request as a whole (the certificate probe,
-  each bootstrap fetch and the main fetch), from the start of the TCP connect until the
-  response has been read, instead of a limit on each socket operation, so a server that
-  sends a byte just before each timeout can no longer hold the worker thread without end. A
-  request that runs out of time fails with an error that gives the limit; DNS resolution
-  has no limit. The main fetch also reads at most 2 MiB of response and fails beyond that,
-  instead of reading without a cap until allocation fails.
+- `timeout_secs` is now a time limit for each request as a whole (the certificate probe and
+  the main fetch), from the start of the TCP connect until the response has been read,
+  instead of a limit on each socket operation, so a server that sends a byte just before
+  each timeout can no longer hold the worker thread without end. A request that runs out
+  of time fails with an error that gives the limit; DNS resolution has no limit. The main
+  fetch also reads at most 2 MiB of response and fails beyond that, instead of reading
+  without a cap until allocation fails.
 - The MTC parser and verifier in `rust-core/src/mtc/` reject what the root library crate
   rejects; they were copied from it before it was made stricter, and accepted certificates
   it refuses. A DER length in the long form must be minimal. A trust anchor ID, as a
@@ -39,22 +62,20 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
   below its size, and fails with "cosigner quorum not met" before it reads the
   certificate when the quorum is 0 or above the number of cosigners, also for trust
   anchors not built by `TrustAnchors::new`.
-- The main fetch and each bootstrap fetch use a response only once it is complete, by the
-  rules of the Windows test client (`windows-client/`): interim 1xx header blocks are
-  skipped; the header block of the final response must end with an empty line; with
-  chunked transfer coding the terminating chunk must be present; with `Content-Length` the
-  body must be at least that long, and an invalid `Content-Length` is refused; with
-  neither, the connection must have ended with a TLS `close_notify`; a 204 or 304 response
-  has no body. An incomplete response fails the request with an error that says what is
-  missing: the main fetch returns no body, headers or bootstrapped anchors, and a bootstrap
-  fetch builds no anchors. A read error after the first data is an error, except a
+- The main fetch uses a response only once it is complete, by the rules of the Windows test
+  client (`windows-client/`): interim 1xx header blocks are skipped; the header block of
+  the final response must end with an empty line; with chunked transfer coding the
+  terminating chunk must be present; with `Content-Length` the body must be at least that
+  long, and an invalid `Content-Length` is refused; with neither, the connection must have
+  ended with a TLS `close_notify`; a 204 or 304 response has no body. An incomplete
+  response fails the request with an error that says what is missing, and the main fetch
+  returns no body or headers. A read error after the first data is an error, except a
   connection that ends without `close_notify`, which the completeness check judges. The
   status, the headers and the body are then taken from the final response, the body by its
   framing: at most `Content-Length` bytes, or the decoded chunks. Before, a response cut
   short was taken as whole: 400 of 1000 bytes gave an `ok` result, a partial chunk was
-  accepted, a chunked body without its terminating chunk was shown with its raw chunk
-  framing, and a cut-off `anchors.txt` could parse into different, well-formed trust
-  anchors.
+  accepted, and a chunked body without its terminating chunk was shown with its raw chunk
+  framing.
 - `TrustAnchorId::to_oid_dotted` in `rust-core/src/mtc/` gives the exact decimal value of
   every arc, whatever its width, and `TrustAnchorId::from_oid_dotted` accepts an arc of any
   width as long as the binary form stays within 32 bytes, as in the root library crate.
@@ -68,17 +89,14 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
 ### Fixed
 
 - `decode_hex` accepts only ASCII hex digits and rejects other text as invalid hex: text
-  that is not ASCII, such as `log_id = aé1` in a fetched `anchors.txt` or in an override
-  field, made it panic, which the app showed as an internal panic.
+  that is not ASCII, such as `log_id = aé1` in `anchors.txt` or in an override field, made
+  it panic, which the app showed as an internal panic.
 - A fetch result that is not `ok` reports `mtcVerified: false`: a certificate that verified,
   followed by a failed handshake signature or an empty read, gave a failed result titled as
   a verified MTC.
-- Trust anchors bootstrapped from the server (`bootstrappedAnchors`) are returned only with
-  a successful fetch result, so a fetch that fails does not hand back anchors for the app to
-  store for that origin.
-- The TLS handshake signature, on the main fetch and on each bootstrap fetch, is checked by
-  rustls's `verify_tls13_signature` and `verify_tls12_signature` with the key and the
-  algorithm of the certificate's `SubjectPublicKeyInfo`, so a signature is accepted only
+- The TLS handshake signature of the main fetch is checked by rustls's
+  `verify_tls13_signature` and `verify_tls12_signature` with the key and the algorithm of
+  the certificate's `SubjectPublicKeyInfo`, so a signature is accepted only
   from the kind of key the certificate names and only in a scheme the TLS version allows; a
   failed check gives the rustls error. Before, the Rust core dropped the algorithm of the
   `SubjectPublicKeyInfo`, tried the key bytes with every algorithm the crypto provider maps
