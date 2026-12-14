@@ -21,12 +21,22 @@ pub enum MtcError {
     QuorumNotMet,
     /// The certificate is not a well-formed MTC: wrong algorithm, serial rule or field mismatch.
     InvalidCertificate,
-    /// A trust anchor ID is not a valid relative OID or exceeds 32 bytes in binary form.
+    /// A trust anchor ID is not a valid relative OID or exceeds 32 bytes in binary form, or a
+    /// log ID is not a CA ID followed by `0` and a log number from 1 to 65535.
     InvalidAnchor,
     /// A static configuration is invalid (e.g. quorum 0 or above the cosigner count).
     InvalidConfig,
     /// Signing failed (key unusable or the crypto backend refused).
     SigningFailed,
+    /// The certificate's serial number is in one of the relying party's revoked ranges
+    /// (draft §7.2 step 4, §7.5).
+    Revoked,
+    /// The certificate's issuer is not the configured CA ID as a distinguished name
+    /// (draft §7.2 step 6).
+    IssuerMismatch,
+    /// No valid signature by the CA cosigner, the configured cosigner whose ID is the CA ID
+    /// (draft §5.4, §7.3).
+    CaCosignatureMissing,
 }
 
 impl fmt::Display for MtcError {
@@ -41,6 +51,9 @@ impl fmt::Display for MtcError {
             Self::InvalidAnchor => "invalid trust anchor ID",
             Self::InvalidConfig => "invalid trust configuration",
             Self::SigningFailed => "signing failed",
+            Self::Revoked => "serial number in a revoked range",
+            Self::IssuerMismatch => "issuer is not the configured CA ID",
+            Self::CaCosignatureMissing => "no valid signature by the CA cosigner",
         };
         f.write_str(what)
     }

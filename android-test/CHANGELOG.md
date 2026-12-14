@@ -79,12 +79,43 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
 - `TrustAnchorId::to_oid_dotted` in `rust-core/src/mtc/` gives the exact decimal value of
   every arc, whatever its width, and `TrustAnchorId::from_oid_dotted` accepts an arc of any
   width as long as the binary form stays within 32 bytes, as in the root library crate.
-  Verification compares the log ID's last arc with the log number at its full width: an
-  arc outside 1 to 65535 does not match, and verification fails as for any other mismatch.
-  Before, only the low 64 bits of an arc were kept: two different IDs could give the same
-  dotted text, and with it the same name in the bytes a cosignature is made over; a log ID
-  whose last arc is 2^64 + 1 matched log number 1; and a dotted ID with an arc of 2^64 or
-  above was refused.
+  `TrustAnchors::new` reads the log number from the log ID's last arc at its full width: an
+  arc outside 1 to 65535 is no log number, and the log ID is refused with "invalid trust
+  anchor ID". Before, only the low 64 bits of an arc were kept: two different IDs could
+  give the same dotted text, and with it the same name in the bytes a cosignature is made
+  over; a log ID whose last arc is 2^64 + 1 matched log number 1; and a dotted ID with an
+  arc of 2^64 or above was refused.
+- Verification in `rust-core/src/mtc/` follows draft-ietf-plants-merkle-tree-certs-09 §7.
+  `TrustAnchors` holds what §7.1 configures: the CA ID (`ca_id`, in place of `log_id`), the
+  cosigners, the quorum, revoked ranges of serial numbers and trusted subtrees.
+  `TrustAnchors::new` takes a log ID as before: the CA ID is the log ID without its last
+  two arcs, which must be `0` and a log number from 1 to 65535, and every serial number
+  outside that log is revoked; `TrustAnchors::for_ca` accepts every log of the CA. Both
+  refuse trust anchors in which no cosigner has the CA ID. `with_revoked_ranges` and
+  `with_trusted_subtrees` add entries, and refuse a range whose first serial number is
+  above its last, and a trusted subtree of log number 0, an empty one or one that is not a
+  valid subtree. Since the fields are public, verification checks all of these rules again
+  before it reads the certificate; a broken entry fails with "invalid trust
+  configuration", a quorum out of range with "cosigner quorum not met". A certificate
+  whose serial number is in a revoked range fails with "serial number is in a revoked
+  range" (§7.2 step 4). Its issuer must be byte for byte the CA ID as a distinguished name
+  (`TrustAnchorId::to_name_der`, §5.2.1, §6.2), else it fails with "certificate issuer is
+  not the CA ID"; the log ID in the signed `CosignedSubtree` is built from the CA ID and
+  the serial's log number (§7.2 step 6). A subtree that matches a trusted subtree is
+  accepted when its hash is equal and refused when it is not, without cosignatures
+  (§7.2 step 11). Otherwise a valid cosignature from the CA cosigner, the cosigner whose
+  ID is the CA ID (§5.4), is required besides the quorum, else the certificate fails with
+  "no valid cosignature from the CA cosigner" (§7.2 step 12, §7.3); the result's
+  `mtcError` gives these texts, as it gives those of the other verification errors. The
+  core builds its anchors with `TrustAnchors::new` from the bundled `anchors.txt` and the
+  request's overrides. When the bundled `anchors.txt` has no cosigner with the CA ID, a
+  fetch that verifies a server's MTC and the offline self-test fail, and when a
+  `cosigner_id` or `log_id` override leaves none, a fetch that verifies a server's MTC
+  fails, with an error that says the CA cosigner, whose ID is the CA ID of the log ID, must
+  be among the cosigners. Before,
+  verification compared only the last arc of the log ID with the serial's log number,
+  compared the issuer with nothing, and accepted any configured cosigners that reached the
+  quorum.
 
 ### Fixed
 

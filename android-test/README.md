@@ -15,10 +15,11 @@ verification for any URL/file on an Android phone (`arm64-v8a`, Android 8.0+ / A
   If the server presents a standard X.509 certificate (for example
   `https://www.cloudflare.com/`), it automatically falls back to Android's native
   `HttpsURLConnection` and system CA trust store.
-- **MTC only (fail-closed):** Requires a valid MTC (`id-alg-mtcProof`, RFC 9162 Merkle
-  inclusion proof, ML-DSA-65 cosignature quorum, a subject CN equal to the server name
-  without regard to ASCII case, and the current time between notBefore and notAfter, both
-  inclusive) and rejects standard X.509 servers.
+- **MTC only (fail-closed):** Requires a valid MTC (`id-alg-mtcProof`, a serial number
+  from the configured log, the CA ID as issuer, RFC 9162 Merkle inclusion proof, ML-DSA-65
+  cosignature quorum including a valid cosignature from the CA cosigner, whose ID is the CA
+  ID, a subject CN equal to the server name without regard to ASCII case, and the current
+  time between notBefore and notAfter, both inclusive) and rejects standard X.509 servers.
 - **X.509 only:** Fetches the URL using Android's native `HttpsURLConnection` and platform
   CA trust store, showing X.509 certificate details or the exact platform rejection when a
   server presents an MTC.

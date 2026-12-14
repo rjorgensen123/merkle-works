@@ -35,13 +35,24 @@ from the CA cosigner and trusted cosigners.
 
 ## Step 3 — verification
 
-The verifying side parses the X.509 certificate, extracts the `MTCProof` from `signatureValue`,
-evaluates the inclusion proof to the subtree hash, verifies each cosignature against the
-trusted cosigner keys (trust anchor IDs), and checks the certificate fields against the log
-entry. Any failure is an error, never a partial acceptance.
+The verifying side is a relying party, configured as draft §7.1 describes, in a
+`TrustAnchors`: the CA ID, the CA cosigner (whose cosigner ID is the CA ID) and any other
+trusted cosigners with the quorum of valid signatures it requires, the revoked ranges of
+serial numbers, and the trusted subtrees. `TrustAnchors::for_ca` builds one for a CA;
+`TrustAnchors::new` builds one from a log ID and revokes the serial numbers of every other log
+of that CA.
 
-Note that, per draft §7.2, the relying party (the client) is responsible for checking that
-the certificate is within its validity window and that the requested name matches the
-certificate's subject/SAN — `verify_standalone_mtc` checks the Merkle/cosignature/log-binding only.
+`verify_standalone_mtc` follows the steps of draft §7.2: it parses the X.509 certificate and
+extracts the `MTCProof` from `signatureValue`, refuses a serial number in a revoked range,
+requires the issuer to be the CA ID as a distinguished name, rebuilds the log entry from the
+certificate's fields and evaluates the inclusion proof to the subtree hash. When the subtree
+is a configured trusted subtree, that hash must equal the trusted one, and cosignatures are
+not looked at; otherwise the cosignatures over the subtree must include a valid one by the CA
+cosigner and reach the quorum. Any failure is an error, never a partial
+acceptance.
+
+`verify_standalone_mtc` replaces only the signature verification part of X.509 path
+validation (draft §7.2). The checks it leaves to the relying party, such as the validity time
+and the name, are listed under `verify_standalone_mtc` in **[API](API.md)**.
 
 The exact types, functions and errors are in **[API](API.md)**.

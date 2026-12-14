@@ -50,34 +50,200 @@ pub struct TrustedCosigner {
     pub public_key: Vec<u8>,
 }
 
+/// A range of revoked serial numbers, both ends included (§7.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokedRange {
+    pub first: u64,
+    pub last: u64,
+}
+
+/// A subtree of one of the CA's logs that the relying party trusts by its hash (§7.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedSubtree {
+    pub log_number: u16,
+    pub start: u64,
+    pub end: u64,
+    pub hash: Hash,
+}
+
+/// The configuration of a relying party (§7.1): the CA's ID, the cosigners as pairs of
+/// cosigner ID and public key, the number of them whose cosignatures are required, the
+/// revoked ranges of serial numbers and the trusted subtrees. The CA cosigner is the
+/// cosigner whose ID is the CA ID (§5.4).
 #[derive(Clone, Debug)]
 pub struct TrustAnchors {
-    pub log_id: TrustAnchorId,
+    pub ca_id: TrustAnchorId,
     pub cosigners: Vec<TrustedCosigner>,
     pub quorum: usize,
+    pub revoked_ranges: Vec<RevokedRange>,
+    pub trusted_subtrees: Vec<TrustedSubtree>,
 }
 
 impl TrustAnchors {
+    /// The trust anchors of the CA `ca_id`, accepting every log of the CA, with no revoked
+    /// ranges and no trusted subtrees. The quorum must be from 1 to the number of
+    /// cosigners, and one cosigner must have the CA ID as its ID.
+    pub fn for_ca(
+        ca_id: TrustAnchorId,
+        cosigners: Vec<TrustedCosigner>,
+        quorum: usize,
+    ) -> Result<Self, MtcError> {
+        check_quorum(quorum, cosigners.len())?;
+        check_ca_cosigner(&ca_id, &cosigners)?;
+        Ok(Self {
+            ca_id,
+            cosigners,
+            quorum,
+            revoked_ranges: Vec::new(),
+            trusted_subtrees: Vec::new(),
+        })
+    }
+
+    /// The trust anchors of the one log `log_id`: the CA ID is the log ID without its last
+    /// two arcs, which must be `0` and a log number from 1 to 65535 (else
+    /// [`MtcError::InvalidAnchor`]), and every serial number outside that log is revoked.
+    /// The quorum and the CA cosigner are checked as by [`TrustAnchors::for_ca`].
     pub fn new(
         log_id: TrustAnchorId,
         cosigners: Vec<TrustedCosigner>,
         quorum: usize,
     ) -> Result<Self, MtcError> {
-        if quorum == 0 || quorum > cosigners.len() {
-            return Err(MtcError::QuorumNotMet);
+        check_quorum(quorum, cosigners.len())?;
+        let (ca_id, log_number) = split_log_id(&log_id)?;
+        let mut anchors = Self::for_ca(ca_id, cosigners, quorum)?;
+        // The serial numbers of log `log_number` are `log_number << 48` up to
+        // `((log_number + 1) << 48) - 1`; log number 65535 is the last log.
+        let first_of_log = u64::from(log_number) << 48;
+        anchors.revoked_ranges.push(RevokedRange {
+            first: 0,
+            last: first_of_log - 1,
+        });
+        if log_number < u16::MAX {
+            anchors.revoked_ranges.push(RevokedRange {
+                first: (u64::from(log_number) + 1) << 48,
+                last: u64::MAX,
+            });
         }
-        Ok(Self {
-            log_id,
-            cosigners,
-            quorum,
-        })
+        Ok(anchors)
     }
+
+    /// These trust anchors with `ranges` added to their revoked ranges. A range whose
+    /// `first` is above its `last` is [`MtcError::InvalidConfig`].
+    pub fn with_revoked_ranges(mut self, ranges: Vec<RevokedRange>) -> Result<Self, MtcError> {
+        check_revoked_ranges(&ranges)?;
+        self.revoked_ranges.extend(ranges);
+        Ok(self)
+    }
+
+    /// These trust anchors with `subtrees` added to their trusted subtrees. A subtree with
+    /// log number 0, with `start` not below `end`, or that is not a valid subtree is
+    /// [`MtcError::InvalidConfig`].
+    pub fn with_trusted_subtrees(
+        mut self,
+        subtrees: Vec<TrustedSubtree>,
+    ) -> Result<Self, MtcError> {
+        check_trusted_subtrees(&subtrees)?;
+        self.trusted_subtrees.extend(subtrees);
+        Ok(self)
+    }
+}
+
+/// A revoked range must not have its `first` serial number above its `last`: such a range
+/// would revoke nothing.
+fn check_revoked_ranges(ranges: &[RevokedRange]) -> Result<(), MtcError> {
+    if ranges.iter().any(|range| range.first > range.last) {
+        return Err(MtcError::InvalidConfig);
+    }
+    Ok(())
+}
+
+/// A trusted subtree must be of a log (log number 1 or above), not empty, and a valid
+/// subtree: any other entry would never match a certificate.
+fn check_trusted_subtrees(subtrees: &[TrustedSubtree]) -> Result<(), MtcError> {
+    if subtrees.iter().any(|subtree| {
+        subtree.log_number == 0
+            || subtree.start >= subtree.end
+            || !is_valid_subtree(subtree.start, subtree.end, u64::MAX)
+    }) {
+        return Err(MtcError::InvalidConfig);
+    }
+    Ok(())
+}
+
+/// A quorum must be from 1 to the number of cosigners: a quorum of 0 would accept a
+/// certificate without any cosignature.
+fn check_quorum(quorum: usize, cosigner_count: usize) -> Result<(), MtcError> {
+    if quorum == 0 || quorum > cosigner_count {
+        return Err(MtcError::QuorumNotMet);
+    }
+    Ok(())
+}
+
+/// One cosigner must be the CA cosigner, whose ID is the CA ID (§5.4), since its
+/// cosignature is required (§7.3).
+fn check_ca_cosigner(ca_id: &TrustAnchorId, cosigners: &[TrustedCosigner]) -> Result<(), MtcError> {
+    if !cosigners.iter().any(|cosigner| cosigner.id == *ca_id) {
+        return Err(MtcError::InvalidConfig);
+    }
+    Ok(())
+}
+
+/// The log ID of log `log_number` of the CA `ca_id` (§5.2): the CA ID, then the arc `0`,
+/// then the log number. [`MtcError::InvalidAnchor`] when it does not fit in
+/// [`MAX_TRUST_ANCHOR_ID_BYTES`](super::anchor::MAX_TRUST_ANCHOR_ID_BYTES) octets.
+pub fn build_log_id(ca_id: &TrustAnchorId, log_number: u16) -> Result<TrustAnchorId, MtcError> {
+    let mut bytes = ca_id.as_bytes().to_vec();
+    bytes.push(0);
+    // The log number as a base-128 subidentifier: big-endian 7-bit groups, the high bit
+    // set on every octet but the last.
+    let mut groups = vec![(log_number & 0x7f) as u8];
+    let mut rest = log_number >> 7;
+    while rest != 0 {
+        groups.push(0x80 | (rest & 0x7f) as u8);
+        rest >>= 7;
+    }
+    bytes.extend(groups.iter().rev());
+    TrustAnchorId::from_binary(&bytes)
+}
+
+/// The CA ID and the log number of the log ID `log_id` (§5.2): the CA ID is the log ID
+/// without its last two arcs, which must be `0` and a log number from 1 to 65535, else
+/// [`MtcError::InvalidAnchor`].
+pub fn split_log_id(log_id: &TrustAnchorId) -> Result<(TrustAnchorId, u16), MtcError> {
+    let bytes = log_id.as_bytes();
+    // The end (exclusive) of each arc: an arc ends at an octet without the high bit.
+    let arc_ends: Vec<usize> = bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| *b & 0x80 == 0)
+        .map(|(i, _)| i + 1)
+        .collect();
+    let [.., ca_end, zero_end, log_end] = arc_ends[..] else {
+        return Err(MtcError::InvalidAnchor);
+    };
+    // `TrustAnchorId` holds minimal subidentifiers, so the arc 0 is the one octet 0x00, and
+    // a log number up to 65535 takes at most three octets.
+    if zero_end != ca_end + 1 || bytes[ca_end] != 0 || log_end - zero_end > 3 {
+        return Err(MtcError::InvalidAnchor);
+    }
+    let value = bytes[zero_end..log_end]
+        .iter()
+        .fold(0u32, |acc, b| (acc << 7) | u32::from(b & 0x7f));
+    let log_number = u16::try_from(value)
+        .ok()
+        .filter(|n| *n != 0)
+        .ok_or(MtcError::InvalidAnchor)?;
+    let ca_id = TrustAnchorId::from_binary(&bytes[..ca_end])?;
+    Ok((ca_id, log_number))
 }
 
 #[derive(Clone, Debug)]
 pub struct VerifiedMtc {
     pub inspected: InspectedMtc,
     pub verified_cosigners: Vec<TrustAnchorId>,
+    /// The subtree matched a trusted subtree, and was accepted by its hash without
+    /// cosignatures (§7.2 step 11).
+    pub trusted_subtree: bool,
 }
 
 /// Extract `(algorithm_oid, raw_public_key_bytes)` from a DER `SubjectPublicKeyInfo` SEQUENCE TLV.
@@ -275,33 +441,55 @@ pub fn verify_standalone_mtc(
     cert_der: &[u8],
     anchors: &TrustAnchors,
 ) -> Result<VerifiedMtc, MtcError> {
-    // The fields of `TrustAnchors` are public, so the quorum rule of `TrustAnchors::new` is
-    // checked here as well: a quorum of 0 would accept a certificate without any cosignature.
-    if anchors.quorum == 0 || anchors.quorum > anchors.cosigners.len() {
-        return Err(MtcError::QuorumNotMet);
-    }
+    // The fields of `TrustAnchors` are public, so every rule of its constructors and of its
+    // `with_` methods is checked here as well, before the certificate is read: the quorum,
+    // the CA cosigner, the revoked ranges and the trusted subtrees.
+    check_quorum(anchors.quorum, anchors.cosigners.len())?;
+    check_ca_cosigner(&anchors.ca_id, &anchors.cosigners)?;
+    check_revoked_ranges(&anchors.revoked_ranges)?;
+    check_trusted_subtrees(&anchors.trusted_subtrees)?;
     let inspected = inspect_mtc(cert_der)?;
+    // §7.2 step 4: a serial number in a revoked range.
+    let serial = inspected.parsed.serial;
+    if anchors
+        .revoked_ranges
+        .iter()
+        .any(|range| range.first <= serial && serial <= range.last)
+    {
+        return Err(MtcError::Revoked);
+    }
+    // Step 5: log number 0 is no log.
     if inspected.log_number == 0 {
         return Err(MtcError::InvalidCertificate);
     }
-    // The log ID's last arc is the log number. The arc can have any width; one above 65535
-    // is no log number and does not match.
-    let log_id_dotted = anchors.log_id.to_oid_dotted();
-    let last_arc = log_id_dotted
-        .rsplit('.')
-        .next()
-        .filter(|arc| !arc.is_empty() && arc.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or(MtcError::InvalidAnchor)?;
-    if last_arc.parse::<u16>().ok() != Some(inspected.log_number) {
-        return Err(MtcError::InvalidCertificate);
+    // Step 6: the issuer is the CA ID as a distinguished name, byte for byte, and the log ID
+    // is built from the CA ID and the log number.
+    if inspected.parsed.issuer_der != anchors.ca_id.to_name_der() {
+        return Err(MtcError::IssuerMismatch);
     }
+    let log_id = build_log_id(&anchors.ca_id, inspected.log_number)?;
     // The subtree must be a valid subtree: start a multiple of BIT_CEIL(end - start). The
     // verifier does not know the log size, so it passes u64::MAX.
-    let proof = &inspected.parsed.proof;
-    if !is_valid_subtree(proof.start, proof.end, u64::MAX) {
+    let (start, end) = (inspected.parsed.proof.start, inspected.parsed.proof.end);
+    if !is_valid_subtree(start, end, u64::MAX) {
         return Err(MtcError::InvalidProof);
     }
-    let log_origin = oid_name(&anchors.log_id);
+    // Step 11: a trusted subtree decides by its hash alone.
+    if let Some(trusted) = anchors.trusted_subtrees.iter().find(|subtree| {
+        subtree.log_number == inspected.log_number && subtree.start == start && subtree.end == end
+    }) {
+        if trusted.hash != inspected.subtree_hash {
+            return Err(MtcError::InvalidProof);
+        }
+        return Ok(VerifiedMtc {
+            inspected,
+            verified_cosigners: Vec::new(),
+            trusted_subtree: true,
+        });
+    }
+    // Step 12: the signatures of the configured cosigners; the others are ignored. The CA
+    // cosigner's is required (§7.3), and the quorum must be met.
+    let log_origin = oid_name(&log_id);
     let mut verified_cosigners = Vec::new();
     for sig in &inspected.parsed.proof.signatures {
         let Some(cosigner) = anchors.cosigners.iter().find(|c| c.id == sig.cosigner_id) else {
@@ -318,12 +506,16 @@ pub fn verify_standalone_mtc(
         verify_mldsa65(&cosigner.public_key, &subtree, &sig.signature)?;
         verified_cosigners.push(cosigner.id.clone());
     }
+    if !verified_cosigners.contains(&anchors.ca_id) {
+        return Err(MtcError::CaCosignatureMissing);
+    }
     if verified_cosigners.len() < anchors.quorum {
         return Err(MtcError::QuorumNotMet);
     }
     Ok(VerifiedMtc {
         inspected,
         verified_cosigners,
+        trusted_subtree: false,
     })
 }
 
@@ -466,14 +658,15 @@ mod tests {
         assert_eq!(cosigner_pub.len(), 1952);
 
         let log_id = TrustAnchorId::from_oid_dotted("32473.100.0.1").unwrap();
-        let cosigner_id = TrustAnchorId::from_oid_dotted("32473.1").unwrap();
+        // The CA cosigner: its ID is the CA ID, which is also the issuer.
+        let cosigner_id = ca_id();
 
         let spki_alg = der::tlv(0x30, &der::tlv(0x06, &[0x2b, 0x65, 0x70])); // Ed25519
         let spki_der = der::tlv(0x30, &[&spki_alg[..], &der::tlv(0x03, &[0, 1, 2, 3])[..]].concat());
 
         let entry_tbs = TbsCertificateLogEntry {
             version: Some(vec![0xa0, 0x03, 0x02, 0x01, 0x02]),
-            issuer: dn("Test MTC CA"),
+            issuer: ca_id().to_name_der(),
             validity: validity(),
             subject: dn("example.test"),
             subject_public_key_algorithm: spki_alg,
@@ -510,7 +703,7 @@ mod tests {
         let cert = build_standalone_cert_for_test(
             1,
             0,
-            &dn("Test MTC CA"),
+            &ca_id().to_name_der(),
             &validity(),
             &dn("example.test"),
             &spki_der,
@@ -540,19 +733,43 @@ mod tests {
         assert_eq!(verified.verified_cosigners.len(), 1);
     }
 
-    /// A certificate from log `log_number` for entry `index` of a log of `end` entries,
-    /// with its inclusion proof to the subtree `[start, end)` and one cosignature over that
-    /// subtree, and the trust anchors for that log and cosigner with a quorum of 1.
-    fn signed_fixture(
+    /// The seed of the CA cosigner's key, and of the key of another cosigner.
+    const CA_SEED: u8 = 0x42;
+    const OTHER_SEED: u8 = 0x43;
+
+    /// The CA ID of the fixtures.
+    fn ca_id() -> TrustAnchorId {
+        TrustAnchorId::from_oid_dotted("32473.100").unwrap()
+    }
+
+    /// The ID of a cosigner other than the CA cosigner.
+    fn other_cosigner_id() -> TrustAnchorId {
+        TrustAnchorId::from_oid_dotted("32473.1").unwrap()
+    }
+
+    fn signing_key(seed: u8) -> SigningKey<MlDsa65> {
+        SigningKey::<MlDsa65>::from_seed(&[seed; 32].into())
+    }
+
+    fn trusted(id: &TrustAnchorId, key: &SigningKey<MlDsa65>) -> TrustedCosigner {
+        TrustedCosigner {
+            id: id.clone(),
+            public_key: key.verifying_key().encode().to_vec(),
+        }
+    }
+
+    /// A certificate from log `log_number` of the CA `ca_id()` for entry `index` of a log
+    /// of `end` entries, with `issuer`, its inclusion proof to the subtree `[start, end)` and
+    /// one cosignature over that subtree by each of `signers`; and the subtree's hash.
+    fn signed_cert(
         log_number: u16,
         index: u64,
         start: u64,
         end: u64,
-    ) -> (CertificateDer<'static>, TrustAnchors) {
-        let seed = [0x42u8; 32].into();
-        let sk = SigningKey::<MlDsa65>::from_seed(&seed);
-        let log_id = TrustAnchorId::from_oid_dotted(&format!("32473.100.0.{log_number}")).unwrap();
-        let cosigner_id = TrustAnchorId::from_oid_dotted("32473.1").unwrap();
+        issuer: &[u8],
+        signers: &[(&TrustAnchorId, &SigningKey<MlDsa65>)],
+    ) -> (CertificateDer<'static>, Hash) {
+        let log_id = build_log_id(&ca_id(), log_number).unwrap();
         let spki_alg = der::tlv(0x30, &der::tlv(0x06, &[0x2b, 0x65, 0x70]));
         let spki_der = der::tlv(
             0x30,
@@ -560,7 +777,7 @@ mod tests {
         );
         let entry_tbs = TbsCertificateLogEntry {
             version: Some(vec![0xa0, 0x03, 0x02, 0x01, 0x02]),
-            issuer: dn("Test MTC CA"),
+            issuer: issuer.to_vec(),
             validity: validity(),
             subject: dn("example.test"),
             subject_public_key_algorithm: spki_alg,
@@ -586,40 +803,66 @@ mod tests {
         for h in &tree.inclusion_proof(index, start, end).unwrap() {
             inclusion_proof.extend_from_slice(h);
         }
-        let subtree = CosignedSubtree {
-            cosigner_name: oid_name(&cosigner_id),
-            timestamp: 0,
-            log_origin: oid_name(&log_id),
-            start,
-            end,
-            subtree_hash: tree.mth(start, end).unwrap(),
-        };
-        let sig = sk.sign(&subtree.encode()).encode().to_vec();
+        let subtree_hash = tree.mth(start, end).unwrap();
+        let mut cosignatures: Vec<Cosignature> = signers
+            .iter()
+            .map(|(id, key)| {
+                let subtree = CosignedSubtree {
+                    cosigner_name: oid_name(id),
+                    timestamp: 0,
+                    log_origin: oid_name(&log_id),
+                    start,
+                    end,
+                    subtree_hash,
+                };
+                Cosignature {
+                    cosigner_id: (*id).clone(),
+                    signature: key.sign(&subtree.encode()).encode().to_vec(),
+                }
+            })
+            .collect();
+        // The proof holds the cosignatures ordered by cosigner ID: shorter first, then by
+        // the octets.
+        cosignatures.sort_by(|a, b| {
+            let (a, b) = (a.cosigner_id.as_bytes(), b.cosigner_id.as_bytes());
+            (a.len(), a).cmp(&(b.len(), b))
+        });
         let cert = build_standalone_cert_for_test(
             log_number,
             index,
-            &dn("Test MTC CA"),
+            issuer,
             &validity(),
             &dn("example.test"),
             &spki_der,
             start,
             end,
             inclusion_proof,
-            vec![Cosignature {
-                cosigner_id: cosigner_id.clone(),
-                signature: sig,
-            }],
+            cosignatures,
         )
         .unwrap();
-        let anchors = TrustAnchors::new(
-            log_id,
-            vec![TrustedCosigner {
-                id: cosigner_id,
-                public_key: sk.verifying_key().encode().to_vec(),
-            }],
-            1,
-        )
-        .unwrap();
+        (cert, subtree_hash)
+    }
+
+    /// A certificate from log `log_number` of the CA `ca_id()` for entry `index` of a log
+    /// of `end` entries, with the CA ID as issuer, its inclusion proof to the subtree
+    /// `[start, end)` and the CA cosigner's cosignature over that subtree; and the trust
+    /// anchors of the CA, for every log, with the CA cosigner and a quorum of 1.
+    fn signed_fixture(
+        log_number: u16,
+        index: u64,
+        start: u64,
+        end: u64,
+    ) -> (CertificateDer<'static>, TrustAnchors) {
+        let key = signing_key(CA_SEED);
+        let (cert, _) = signed_cert(
+            log_number,
+            index,
+            start,
+            end,
+            &ca_id().to_name_der(),
+            &[(&ca_id(), &key)],
+        );
+        let anchors = TrustAnchors::for_ca(ca_id(), vec![trusted(&ca_id(), &key)], 1).unwrap();
         (cert, anchors)
     }
 
@@ -816,19 +1059,278 @@ mod tests {
 
     #[test]
     fn log_id_last_arc_wider_than_64_bits_does_not_match_log_number() {
-        // The fixture is issued from log 1; this log ID's last arc is 2^64 + 1, which a
-        // 64-bit accumulator would read as 1.
-        let (cert, anchors) = signed_fixture(1, 0, 0, 1);
+        // This log ID's last arc is 2^64 + 1, which a 64-bit accumulator would read as 1: it
+        // is no log number, so the log ID is refused.
+        let (_, anchors) = signed_fixture(1, 0, 0, 1);
         let log_id = TrustAnchorId::from_binary(&[
             0x81, 0xfd, 0x59, 0x64, 0x00, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
             0x01,
         ])
         .unwrap();
         assert_eq!(log_id.to_oid_dotted(), "32473.100.0.18446744073709551617");
-        let anchors = TrustAnchors { log_id, ..anchors };
+        assert!(matches!(
+            TrustAnchors::new(log_id, anchors.cosigners, 1),
+            Err(MtcError::InvalidAnchor)
+        ));
+    }
+
+    #[test]
+    fn serial_in_a_revoked_range_rejected() {
+        let (cert, anchors) = signed_fixture(1, 2, 2, 4);
+        let serial = parse_mtc(cert.as_ref()).unwrap().serial;
+        assert_eq!(serial, (1 << 48) | 2);
+        let around = anchors
+            .clone()
+            .with_revoked_ranges(vec![
+                RevokedRange {
+                    first: 0,
+                    last: serial - 1,
+                },
+                RevokedRange {
+                    first: serial + 1,
+                    last: u64::MAX,
+                },
+            ])
+            .unwrap();
+        assert!(verify_standalone_mtc(cert.as_ref(), &around).is_ok());
+        let revoked = anchors
+            .clone()
+            .with_revoked_ranges(vec![RevokedRange {
+                first: serial,
+                last: serial,
+            }])
+            .unwrap();
+        assert!(matches!(
+            verify_standalone_mtc(cert.as_ref(), &revoked),
+            Err(MtcError::Revoked)
+        ));
+        // A range whose first serial number is above its last is refused.
+        assert!(matches!(
+            anchors.with_revoked_ranges(vec![RevokedRange {
+                first: serial + 1,
+                last: serial,
+            }]),
+            Err(MtcError::InvalidConfig)
+        ));
+    }
+
+    #[test]
+    fn new_revokes_every_other_log_of_the_ca_and_for_ca_accepts_them() {
+        let cosigners = vec![trusted(&ca_id(), &signing_key(CA_SEED))];
+        let anchors_of_log = |log_number| {
+            TrustAnchors::new(
+                build_log_id(&ca_id(), log_number).unwrap(),
+                cosigners.clone(),
+                1,
+            )
+        };
+        let (cert, for_ca) = signed_fixture(2, 0, 0, 1);
+        assert!(for_ca.revoked_ranges.is_empty());
+        assert!(verify_standalone_mtc(cert.as_ref(), &for_ca).is_ok());
+        let log_2 = anchors_of_log(2).unwrap();
+        assert_eq!(log_2.ca_id, ca_id());
+        assert_eq!(
+            log_2.revoked_ranges,
+            [
+                RevokedRange {
+                    first: 0,
+                    last: (2 << 48) - 1,
+                },
+                RevokedRange {
+                    first: 3 << 48,
+                    last: u64::MAX,
+                },
+            ]
+        );
+        assert!(verify_standalone_mtc(cert.as_ref(), &log_2).is_ok());
+        for log_number in [1, 3] {
+            assert!(matches!(
+                verify_standalone_mtc(cert.as_ref(), &anchors_of_log(log_number).unwrap()),
+                Err(MtcError::Revoked)
+            ));
+        }
+        // Log number 65535 is the last log: only the serial numbers below it are revoked.
+        assert_eq!(
+            anchors_of_log(u16::MAX).unwrap().revoked_ranges,
+            [RevokedRange {
+                first: 0,
+                last: (u64::from(u16::MAX) << 48) - 1,
+            }]
+        );
+        // The last two arcs of a log ID are 0 and a log number from 1 to 65535, after a CA ID.
+        for log_id in [
+            "32473.100.0.0",
+            "32473.100.0.65536",
+            "32473.100.0.2097152",
+            "32473.100.1.1",
+            "0.1",
+        ] {
+            let log_id = TrustAnchorId::from_oid_dotted(log_id).unwrap();
+            assert!(matches!(
+                TrustAnchors::new(log_id, cosigners.clone(), 1),
+                Err(MtcError::InvalidAnchor)
+            ));
+        }
+        // A log ID must fit in 32 octets: a CA ID of 30 octets leaves room for the arcs 0
+        // and 1, one of 31 octets does not.
+        assert!(build_log_id(&TrustAnchorId::from_binary(&[0x01; 30]).unwrap(), 1).is_ok());
+        assert!(matches!(
+            build_log_id(&TrustAnchorId::from_binary(&[0x01; 31]).unwrap(), 1),
+            Err(MtcError::InvalidAnchor)
+        ));
+    }
+
+    #[test]
+    fn issuer_other_than_the_ca_id_rejected() {
+        let key = signing_key(CA_SEED);
+        let (_, anchors) = signed_fixture(1, 0, 0, 1);
+        // Cosigned by the CA cosigner, with another name as issuer.
+        for issuer in [dn("Test MTC CA"), other_cosigner_id().to_name_der()] {
+            let (cert, _) = signed_cert(1, 0, 0, 1, &issuer, &[(&ca_id(), &key)]);
+            assert!(matches!(
+                verify_standalone_mtc(cert.as_ref(), &anchors),
+                Err(MtcError::IssuerMismatch)
+            ));
+        }
+    }
+
+    #[test]
+    fn trusted_subtree_decides_by_its_hash_without_cosignatures() {
+        let (_, anchors) = signed_fixture(1, 0, 0, 1);
+        let (cert, hash) = signed_cert(1, 2, 0, 4, &ca_id().to_name_der(), &[]);
         assert!(matches!(
             verify_standalone_mtc(cert.as_ref(), &anchors),
-            Err(MtcError::InvalidCertificate)
+            Err(MtcError::CaCosignatureMissing)
         ));
+        let with_subtree = |log_number, start, end, hash| {
+            anchors.clone().with_trusted_subtrees(vec![TrustedSubtree {
+                log_number,
+                start,
+                end,
+                hash,
+            }])
+        };
+        let verified =
+            verify_standalone_mtc(cert.as_ref(), &with_subtree(1, 0, 4, hash).unwrap()).unwrap();
+        assert!(verified.trusted_subtree);
+        assert!(verified.verified_cosigners.is_empty());
+        let mut other_hash = hash;
+        other_hash[0] ^= 0x01;
+        assert!(matches!(
+            verify_standalone_mtc(cert.as_ref(), &with_subtree(1, 0, 4, other_hash).unwrap()),
+            Err(MtcError::InvalidProof)
+        ));
+        // A trusted subtree of another log does not match, and the cosignatures decide.
+        assert!(matches!(
+            verify_standalone_mtc(cert.as_ref(), &with_subtree(2, 0, 4, hash).unwrap()),
+            Err(MtcError::CaCosignatureMissing)
+        ));
+        // Log number 0, an empty subtree and a misaligned one are refused.
+        for (log_number, start, end) in [(0, 0, 4), (1, 4, 4), (1, 1, 3)] {
+            assert!(matches!(
+                with_subtree(log_number, start, end, hash),
+                Err(MtcError::InvalidConfig)
+            ));
+        }
+    }
+
+    #[test]
+    fn cosignatures_without_the_ca_cosigner_rejected() {
+        let ca_key = signing_key(CA_SEED);
+        let other_key = signing_key(OTHER_SEED);
+        let anchors = TrustAnchors::for_ca(
+            ca_id(),
+            vec![
+                trusted(&ca_id(), &ca_key),
+                trusted(&other_cosigner_id(), &other_key),
+            ],
+            1,
+        )
+        .unwrap();
+        let issuer = ca_id().to_name_der();
+        let (cert, _) = signed_cert(1, 0, 0, 1, &issuer, &[(&other_cosigner_id(), &other_key)]);
+        assert!(matches!(
+            verify_standalone_mtc(cert.as_ref(), &anchors),
+            Err(MtcError::CaCosignatureMissing)
+        ));
+        let (cert, _) = signed_cert(
+            1,
+            0,
+            0,
+            1,
+            &issuer,
+            &[(&ca_id(), &ca_key), (&other_cosigner_id(), &other_key)],
+        );
+        let verified = verify_standalone_mtc(cert.as_ref(), &anchors).unwrap();
+        assert_eq!(verified.verified_cosigners.len(), 2);
+        assert!(!verified.trusted_subtree);
+    }
+
+    #[test]
+    fn configuration_without_the_ca_cosigner_rejected() {
+        let others = vec![trusted(&other_cosigner_id(), &signing_key(OTHER_SEED))];
+        assert!(matches!(
+            TrustAnchors::for_ca(ca_id(), others.clone(), 1),
+            Err(MtcError::InvalidConfig)
+        ));
+        assert!(matches!(
+            TrustAnchors::new(build_log_id(&ca_id(), 1).unwrap(), others.clone(), 1),
+            Err(MtcError::InvalidConfig)
+        ));
+        // In a struct literal, refused before the certificate bytes are read.
+        let (cert, anchors) = signed_fixture(1, 0, 0, 1);
+        let without = TrustAnchors {
+            cosigners: others,
+            ..anchors
+        };
+        assert!(matches!(
+            verify_standalone_mtc(cert.as_ref(), &without),
+            Err(MtcError::InvalidConfig)
+        ));
+        assert!(matches!(
+            verify_standalone_mtc(&[], &without),
+            Err(MtcError::InvalidConfig)
+        ));
+    }
+
+    #[test]
+    fn invalid_ranges_or_subtrees_in_struct_literal_rejected() {
+        let (cert, anchors) = signed_fixture(1, 0, 0, 1);
+        assert!(verify_standalone_mtc(cert.as_ref(), &anchors).is_ok());
+        let subtree = |log_number, start, end| TrustedSubtree {
+            log_number,
+            start,
+            end,
+            hash: [0; 32],
+        };
+        let invalid = [
+            TrustAnchors {
+                revoked_ranges: vec![RevokedRange { first: 1, last: 0 }],
+                ..anchors.clone()
+            },
+            TrustAnchors {
+                trusted_subtrees: vec![subtree(0, 0, 4)],
+                ..anchors.clone()
+            },
+            TrustAnchors {
+                trusted_subtrees: vec![subtree(1, 4, 4)],
+                ..anchors.clone()
+            },
+            TrustAnchors {
+                trusted_subtrees: vec![subtree(1, 1, 3)],
+                ..anchors.clone()
+            },
+        ];
+        for anchors in &invalid {
+            assert!(matches!(
+                verify_standalone_mtc(cert.as_ref(), anchors),
+                Err(MtcError::InvalidConfig)
+            ));
+            // Checked before the certificate bytes are read.
+            assert!(matches!(
+                verify_standalone_mtc(&[], anchors),
+                Err(MtcError::InvalidConfig)
+            ));
+        }
     }
 }

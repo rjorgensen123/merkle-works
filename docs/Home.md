@@ -33,8 +33,9 @@ cosignatures — all primitives from `krypto`.
 - **Encodes and decodes the `MTCProof`** wire structure carried in an X.509 `signatureValue`
   under `id-alg-mtcProof`, with the draft's strict ordering rules.
 - **Computes and verifies cosignatures** over `CosignedSubtree`, via `krypto`.
-- **Builds and verifies standalone MTC certificates** against a configured set of
-  trusted cosigners and quorum.
+- **Builds and verifies standalone MTC certificates**, verifying against a relying party's
+  configuration (draft §7.1): the CA ID, the CA cosigner and other trusted cosigners with a
+  quorum, revoked ranges of serial numbers, and trusted subtrees.
 
 The guide is [`Usage.md`](Usage.md); the exact surface is in [`API.md`](API.md); who reviewed
 the repository, when and at which version, is listed in [`Reviews.md`](Reviews.md); the design,

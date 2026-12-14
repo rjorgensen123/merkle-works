@@ -313,7 +313,7 @@ pub fn save(pki: &DemoPki, path: &str) -> std::io::Result<()> {
 }
 
 /// The content of [`PKI_FILE`] for `pki`: its five fields, each after its length as u32
-/// little-endian.
+/// little-endian. The log ID is that of the CA's current log, [`log_id`].
 fn encode_pki(pki: &DemoPki) -> Vec<u8> {
     let mut out = Vec::new();
     let put = |out: &mut Vec<u8>, b: &[u8]| {
@@ -323,7 +323,7 @@ fn encode_pki(pki: &DemoPki) -> Vec<u8> {
     put(&mut out, pki.mtc_cert.as_ref());
     put(&mut out, &pki.leaf_key_pkcs8);
     put(&mut out, &pki.anchors.cosigners[0].public_key);
-    put(&mut out, pki.anchors.log_id.as_bytes());
+    put(&mut out, log_id().as_bytes());
     put(&mut out, pki.anchors.cosigners[0].id.as_bytes());
     out
 }
@@ -913,9 +913,11 @@ fn write_public_file(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// The content of `anchors.txt` for `anchors`.
+/// The content of `anchors.txt` for `anchors`, with the log ID of the CA's current log,
+/// [`log_id`].
 fn anchors_text(anchors: &TrustAnchors) -> String {
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let log_id = log_id();
     format!(
         "# Public trust anchors for the merkle-works demo PKI (test data only, no private keys).\n\
          log_id = {}  # dotted: {}\n\
@@ -923,8 +925,8 @@ fn anchors_text(anchors: &TrustAnchors) -> String {
          quorum = 1\n\
          cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)\n\
          sample_certificate = mtc.der (standalone MTC, id-alg-mtcProof)\n",
-        hex(anchors.log_id.as_bytes()),
-        anchors.log_id.to_oid_dotted(),
+        hex(log_id.as_bytes()),
+        log_id.to_oid_dotted(),
         hex(anchors.cosigners[0].id.as_bytes()),
         anchors.cosigners[0].id.to_oid_dotted(),
     )
@@ -1115,7 +1117,7 @@ mod tests {
         let pki = issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI");
         let (_, other_pub) = krypto::sign::mldsa65_keypair().unwrap();
         let anchors = merkle_works::TrustAnchors::new(
-            pki.anchors.log_id.clone(),
+            log_id(),
             vec![merkle_works::TrustedCosigner {
                 id: pki.anchors.cosigners[0].id.clone(),
                 public_key: other_pub,
@@ -1151,7 +1153,7 @@ mod tests {
         let anchors = ca.anchors().expect("the CA's trust anchors");
         for (issued, index) in [(&first, 0), (&second, 1)] {
             assert_eq!(issued.index, index);
-            assert_eq!(issued.pki.anchors.log_id, anchors.log_id);
+            assert_eq!(issued.pki.anchors.ca_id, anchors.ca_id);
             assert_eq!(issued.pki.anchors.cosigners[0].id, anchors.cosigners[0].id);
             assert_eq!(
                 issued.pki.anchors.cosigners[0].public_key,

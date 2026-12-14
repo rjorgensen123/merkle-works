@@ -68,8 +68,10 @@ The crate does:
   rules for cosignatures, and embed/extract it in an X.509 `signatureValue` with algorithm
   `id-alg-mtcProof` (MTC §6);
 - build a standalone MTC certificate for a log entry (serialNumber =
-  `(log_number << 48) | index`, field-equality rules) and verify one against a configured
-  set of trusted cosigners and their quorum (MTC §6, §7);
+  `(log_number << 48) | index`, field-equality rules) and verify one, in the steps of the
+  draft's §7.2, against the relying party's configuration of the draft's §7.1: the CA ID,
+  the CA cosigner and other trusted cosigners with their quorum, revoked ranges of serial
+  numbers, and trusted subtrees (MTC §6, §7);
 - encode trust anchor IDs in binary and OID dotted-decimal form (MTC §1, §8).
 
 The crate does not:
@@ -101,7 +103,7 @@ One crate root, modules by concern, one error type, everything fail-closed:
 | `entry` | `MTCLogEntry` / `TBSCertificateLogEntry` encode/decode (MTC §3) |
 | `cosign` | `CosignedSubtree` encode, cosigner/log name encoding, sign/verify cosignatures via `krypto` (MTC §5) |
 | `proof` | `MTCProof` encode/decode with the ordering/duplicate rules (MTC §6) |
-| `cert` | Build and parse an MTC X.509 certificate: `id-alg-mtcProof`, serial rule, `signatureValue` embedding, verify against trusted cosigners (MTC §6–§7) |
+| `cert` | Build and parse an MTC X.509 certificate: `id-alg-mtcProof`, serial rule, `signatureValue` embedding, verify against the relying party's configuration (MTC §6–§7) |
 | `anchor` | Trust anchor ID binary and OID forms (MTC §1, §8) |
 | `error` | `MtcError`: every failure, no panics on input, no partial acceptance |
 
@@ -112,8 +114,11 @@ Rules that bind any implementation:
 - Every parser validates lengths and ordering before accepting (the MTCProof cosigner
   ordering is enforced, MTC §6).
 - Verification recomputes everything it can: inclusion proof evaluation to the subtree hash,
-  every cosignature against the cosigner's key from the trust anchor ID, certificate field
-  equality against the log entry.
+  every cosignature of a configured cosigner against that cosigner's key, certificate field
+  equality against the log entry. It checks the serial number against the revoked ranges
+  and the issuer against the CA ID. For a subtree that is a configured trusted subtree
+  the hash must equal the trusted one, and cosignatures are not looked at; for any other
+  subtree a valid signature by the CA cosigner is required besides the quorum.
 - The public surface is mirrored in `docs/API.md`; `tests/docs.rs` fails in both directions.
 
 ## 6. Tests and the demonstration tools

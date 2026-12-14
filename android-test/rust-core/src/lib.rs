@@ -31,7 +31,7 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use crate::mtc::anchor::TrustAnchorId;
 use crate::mtc::cert::{
     ID_ALG_MTC_PROOF_OID, InspectedMtc, TrustAnchors, TrustedCosigner, VerifiedMtc, inspect_mtc,
-    parse_spki, verify_standalone_mtc,
+    parse_spki, split_log_id, verify_standalone_mtc,
 };
 use crate::mtc::cosign::{oid_name, verify_mldsa65_raw};
 use crate::mtc::der;
@@ -470,11 +470,12 @@ fn verify_mldsa65_handshake_sig(
 }
 
 /// Builds the bundled `TrustAnchors` strictly from the contents of `anchors.txt` and
-/// `cosigner-pub.der` (SPKI), the files bundled from `test-pki/`.
+/// `cosigner-pub.der` (SPKI), the files bundled from `test-pki/`. Returns the anchors, the
+/// log ID they were built from, and the cosigner's public key.
 pub fn build_bundled_anchors(
     anchors_txt_bytes: &[u8],
     cosigner_spki_der: &[u8],
-) -> Result<(TrustAnchors, Vec<u8>), String> {
+) -> Result<(TrustAnchors, TrustAnchorId, Vec<u8>), String> {
     let anchors_txt = std::str::from_utf8(anchors_txt_bytes)
         .map_err(|_| "anchors.txt is not valid UTF-8".to_string())?;
 
@@ -509,17 +510,38 @@ pub fn build_bundled_anchors(
         ));
     }
 
+    let log_id = log_id.ok_or("Missing log_id in the bundled anchors.txt")?;
     let anchors = TrustAnchors::new(
-        log_id.ok_or("Missing log_id in the bundled anchors.txt")?,
+        log_id.clone(),
         vec![TrustedCosigner {
             id: cosigner_id.ok_or("Missing cosigner_id in the bundled anchors.txt")?,
             public_key: public_key.clone(),
         }],
         quorum,
     )
-    .map_err(|e| format!("Invalid trust anchors built from the bundled test-pki files: {e}"))?;
+    .map_err(|e| {
+        anchor_config_error(
+            "Invalid trust anchors built from the bundled test-pki files",
+            &log_id,
+            e,
+        )
+    })?;
 
-    Ok((anchors, public_key))
+    Ok((anchors, log_id, public_key))
+}
+
+/// The error `e` of `TrustAnchors::new` for the log `log_id`, after `context`, saying what is
+/// wrong with the configuration; `TrustAnchors::new` gives `MtcError::InvalidConfig` only
+/// when no cosigner has the CA ID.
+fn anchor_config_error(context: &str, log_id: &TrustAnchorId, e: MtcError) -> String {
+    match (e, split_log_id(log_id)) {
+        (MtcError::InvalidConfig, Ok((ca_id, _))) => format!(
+            "{context}: no cosigner has the CA ID {} of the log ID {}; the CA cosigner, whose ID is the CA ID of the log ID, must be among the cosigners",
+            ca_id.to_oid_dotted(),
+            log_id.to_oid_dotted()
+        ),
+        (e, _) => format!("{context}: {e}"),
+    }
 }
 
 /// The trust anchors of a network fetch: the ones bundled at build time from `test-pki/`,
@@ -527,9 +549,9 @@ pub fn build_bundled_anchors(
 /// from the app's cache and the request's bootstrap fields are not used. Returns the
 /// anchors and their description.
 fn bundled_anchors_for_network(req: &FetchRequest) -> Result<(TrustAnchors, String), String> {
-    let (bundled, _public_key) =
+    let (bundled, bundled_log_id, _public_key) =
         build_bundled_anchors(EMBEDDED_ANCHORS_TXT.as_bytes(), EMBEDDED_COSIGNER_PUB_DER)?;
-    let mut log_id = bundled.log_id;
+    let mut log_id = bundled_log_id;
     let mut cosigners = bundled.cosigners;
     let mut quorum = bundled.quorum;
     let mut src = BUNDLED_ANCHORS_SOURCE.to_string();
@@ -550,9 +572,9 @@ fn bundled_anchors_for_network(req: &FetchRequest) -> Result<(TrustAnchors, Stri
         src.push_str(" + custom quorum");
     }
 
-    let anchors = TrustAnchors::new(log_id, cosigners, quorum)
-        .map_err(|e| format!("Invalid trust anchors: {e}"))?;
-    let desc = describe_anchors(&anchors, &src);
+    let anchors = TrustAnchors::new(log_id.clone(), cosigners, quorum)
+        .map_err(|e| anchor_config_error("Invalid trust anchors", &log_id, e))?;
+    let desc = describe_anchors(&log_id, &anchors, &src);
     Ok((anchors, desc))
 }
 
@@ -1157,7 +1179,8 @@ fn parse_trust_anchor_id(raw: &str) -> Result<TrustAnchorId, String> {
     }
 }
 
-fn describe_anchors(anchors: &TrustAnchors, source: &str) -> String {
+/// The description of `anchors`, built from the log ID `log_id`, for the result.
+fn describe_anchors(log_id: &TrustAnchorId, anchors: &TrustAnchors, source: &str) -> String {
     let cosigner_ids: Vec<String> = anchors
         .cosigners
         .iter()
@@ -1165,7 +1188,7 @@ fn describe_anchors(anchors: &TrustAnchors, source: &str) -> String {
         .collect();
     format!(
         "{source} (log={}, cosigners=[{}], quorum={})",
-        anchors.log_id.to_oid_dotted(),
+        log_id.to_oid_dotted(),
         cosigner_ids.join(", "),
         anchors.quorum
     )
@@ -1565,12 +1588,12 @@ pub fn handle_fetch_request(raw_kv: &str) -> String {
 
 pub fn verify_bundled_sample_json() -> String {
     let started = Instant::now();
-    let (anchors, _pk) =
+    let (anchors, log_id, _pk) =
         match build_bundled_anchors(EMBEDDED_ANCHORS_TXT.as_bytes(), EMBEDDED_COSIGNER_PUB_DER) {
             Ok(v) => v,
             Err(e) => return error_json(&e, started.elapsed().as_millis()),
         };
-    let anchors_desc = describe_anchors(&anchors, "offline sample test-pki");
+    let anchors_desc = describe_anchors(&log_id, &anchors, "offline sample test-pki");
     let (is_mtc, sig_oid) = classify_certificate(EMBEDDED_SAMPLE_MTC_DER);
 
     let mut rep = CertReport {
@@ -1898,10 +1921,11 @@ mod tests {
 
     #[test]
     fn bundled_anchors_builder_accepts_valid_anchors_and_spki_only() {
-        let (anchors, raw_pk) =
+        let (anchors, log_id, raw_pk) =
             build_bundled_anchors(EMBEDDED_ANCHORS_TXT.as_bytes(), EMBEDDED_COSIGNER_PUB_DER)
                 .expect("valid anchors.txt + SPKI");
-        assert_eq!(anchors.log_id.to_oid_dotted(), "32473.100.0.1");
+        assert_eq!(log_id.to_oid_dotted(), "32473.100.0.1");
+        assert_eq!(anchors.ca_id.to_oid_dotted(), "32473.100");
         assert_eq!(anchors.cosigners.len(), 1);
         // The CA cosigner's ID is the CA ID.
         assert_eq!(anchors.cosigners[0].id.to_oid_dotted(), "32473.100");
@@ -1913,6 +1937,18 @@ mod tests {
 
         assert!(build_bundled_anchors(EMBEDDED_ANCHORS_TXT.as_bytes(), b"not-a-der-spki").is_err());
         assert!(build_bundled_anchors(EMBEDDED_ANCHORS_TXT.as_bytes(), &raw_pk).is_err());
+    }
+
+    #[test]
+    fn an_anchors_txt_without_the_ca_cosigner_is_a_configuration_error() {
+        let anchors_txt = "log_id = 32473.100.0.1\ncosigner_id = 32473.1\nquorum = 1\n";
+        let err = build_bundled_anchors(anchors_txt.as_bytes(), EMBEDDED_COSIGNER_PUB_DER)
+            .map(|_| ())
+            .expect_err("no cosigner has the CA ID");
+        assert_eq!(
+            err,
+            "Invalid trust anchors built from the bundled test-pki files: no cosigner has the CA ID 32473.100 of the log ID 32473.100.0.1; the CA cosigner, whose ID is the CA ID of the log ID, must be among the cosigners"
+        );
     }
 
     #[test]
@@ -2068,7 +2104,7 @@ mod tests {
 
     /// A report whose certificate verified against the bundled test-pki files.
     fn verified_report() -> CertReport {
-        let (anchors, _raw_pk) =
+        let (anchors, _log_id, _raw_pk) =
             build_bundled_anchors(EMBEDDED_ANCHORS_TXT.as_bytes(), EMBEDDED_COSIGNER_PUB_DER)
                 .expect("bundled anchors");
         let verified = verify_standalone_mtc(EMBEDDED_SAMPLE_MTC_DER, &anchors)
@@ -2121,7 +2157,7 @@ mod tests {
 
     #[test]
     fn network_anchors_are_the_bundled_ones_whatever_the_request_says_about_cache_or_bootstrap() {
-        let (bundled, bundled_key) =
+        let (bundled, bundled_log_id, bundled_key) =
             build_bundled_anchors(EMBEDDED_ANCHORS_TXT.as_bytes(), EMBEDDED_COSIGNER_PUB_DER)
                 .expect("bundled anchors");
         // The fields only the app's anchor cache sent, with a key other than the bundled one.
@@ -2140,7 +2176,8 @@ mod tests {
         for request in requests {
             let (anchors, desc) = bundled_anchors_for_network(&parse_request_kv(&request))
                 .expect("anchors for a network fetch");
-            assert_eq!(anchors.log_id, bundled.log_id, "{request}");
+            assert_eq!(anchors.ca_id, bundled.ca_id, "{request}");
+            assert_eq!(anchors.revoked_ranges, bundled.revoked_ranges, "{request}");
             assert_eq!(anchors.cosigners.len(), 1, "{request}");
             assert_eq!(
                 anchors.cosigners[0].id, bundled.cosigners[0].id,
@@ -2150,7 +2187,7 @@ mod tests {
             assert_eq!(anchors.quorum, bundled.quorum, "{request}");
             assert_eq!(
                 desc,
-                describe_anchors(&bundled, BUNDLED_ANCHORS_SOURCE),
+                describe_anchors(&bundled_log_id, &bundled, BUNDLED_ANCHORS_SOURCE),
                 "{request}"
             );
         }
@@ -2158,14 +2195,15 @@ mod tests {
 
     #[test]
     fn overrides_of_log_id_cosigner_id_and_quorum_are_applied_to_the_bundled_anchors() {
-        let (_, bundled_key) =
+        let (_, _, bundled_key) =
             build_bundled_anchors(EMBEDDED_ANCHORS_TXT.as_bytes(), EMBEDDED_COSIGNER_PUB_DER)
                 .expect("bundled anchors");
-        let overrides = "url=https://example.test/\nlog_id=32473.100.0.2\ncosigner_id=32473.200";
+        // The cosigner ID is the CA ID of the log ID: the CA cosigner.
+        let overrides = "url=https://example.test/\nlog_id=32473.200.0.2\ncosigner_id=32473.200";
         let (anchors, desc) =
             bundled_anchors_for_network(&parse_request_kv(&format!("{overrides}\nquorum=1")))
                 .expect("anchors with overrides");
-        assert_eq!(anchors.log_id.to_oid_dotted(), "32473.100.0.2");
+        assert_eq!(anchors.ca_id.to_oid_dotted(), "32473.200");
         assert_eq!(anchors.cosigners.len(), 1);
         assert_eq!(anchors.cosigners[0].id.to_oid_dotted(), "32473.200");
         assert_eq!(anchors.cosigners[0].public_key, bundled_key);
@@ -2173,6 +2211,7 @@ mod tests {
         assert_eq!(
             desc,
             describe_anchors(
+                &TrustAnchorId::from_oid_dotted("32473.200.0.2").unwrap(),
                 &anchors,
                 &format!(
                     "{BUNDLED_ANCHORS_SOURCE} + custom log_id + custom cosigner_id + custom quorum"
@@ -2192,8 +2231,30 @@ mod tests {
     }
 
     #[test]
+    fn an_override_that_leaves_no_ca_cosigner_is_a_configuration_error() {
+        // A cosigner ID other than the CA ID, and a log ID of another CA than the bundled
+        // cosigner's.
+        let cases = [
+            ("cosigner_id=32473.1", "32473.100", "32473.100.0.1"),
+            ("log_id=32473.200.0.1", "32473.200", "32473.200.0.1"),
+        ];
+        for (field, ca_id, log_id) in cases {
+            let request = format!("url=https://example.test/\n{field}");
+            let err = bundled_anchors_for_network(&parse_request_kv(&request))
+                .map(|_| ())
+                .expect_err("no cosigner has the CA ID");
+            assert_eq!(
+                err,
+                format!(
+                    "Invalid trust anchors: no cosigner has the CA ID {ca_id} of the log ID {log_id}; the CA cosigner, whose ID is the CA ID of the log ID, must be among the cosigners"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn a_request_with_the_old_cache_fields_verifies_against_the_bundled_key() {
-        let (bundled, bundled_key) =
+        let (bundled, bundled_log_id, bundled_key) =
             build_bundled_anchors(EMBEDDED_ANCHORS_TXT.as_bytes(), EMBEDDED_COSIGNER_PUB_DER)
                 .expect("bundled anchors");
         let (other_key, _) = mldsa65_key_and_signature(HANDSHAKE_MESSAGE);
@@ -2201,7 +2262,7 @@ mod tests {
         // log_id, cosigner_id and cosigner_key_hex together: what the app's anchor cache sent.
         let request = format!(
             "url=https://example.test/\nlog_id={}\ncosigner_id={}\ncosigner_key_hex={}\nquorum=1",
-            bundled.log_id.to_oid_dotted(),
+            bundled_log_id.to_oid_dotted(),
             bundled.cosigners[0].id.to_oid_dotted(),
             hex(&other_key)
         );

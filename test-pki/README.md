@@ -23,6 +23,8 @@ let log_id = TrustAnchorId::from_oid_dotted("32473.100.0.1")?;
 let cosigner_id = TrustAnchorId::from_oid_dotted("32473.100")?; // the CA ID
 let spki = std::fs::read("test-pki/cosigner-pub.der")?;
 // strip the SPKI wrapper to get the raw 1952-byte ML-DSA-65 key, then:
+// `new` takes the CA ID 32473.100 from the log ID, requires its CA cosigner among the
+// cosigners, and revokes the serial numbers of every other log of the CA.
 let anchors = TrustAnchors::new(log_id, vec![TrustedCosigner { id: cosigner_id, public_key }], 1)?;
 let cert = std::fs::read("test-pki/mtc.der")?;
 let v = verify_standalone_mtc(&cert, &anchors)?; // v.log_number == 1, v.index is the entry's index

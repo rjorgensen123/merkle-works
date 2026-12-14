@@ -7,9 +7,10 @@
 //! stated in the crate root's `DRAFT` constant): the Merkle tree over a CA's issuance-log
 //! entries, inclusion and
 //! consistency proofs, the `MTCProof` wire structure carried in the X.509 `signatureValue`
-//! under `id-alg-mtcProof`, cosignatures over `CosignedSubtree`, and build/verify of
-//! standalone MTC certificates. It is not a TLS stack; a TLS stack such as `nettls` can take
-//! this crate in to serve or verify MTCs.
+//! under `id-alg-mtcProof`, cosignatures over `CosignedSubtree`, and building standalone MTC
+//! certificates and verifying them against a relying party's configuration (draft §7;
+//! `verify_standalone_mtc` documents the steps and what it leaves to the caller). It is not a
+//! TLS stack; a TLS stack such as `nettls` can take this crate in to serve or verify MTCs.
 //!
 //! The crate builds no cryptographic primitive of its own: SHA-256, ML-DSA signatures,
 //! randomness and encodings come from the `krypto` crate. DER/X.509 parsing is the
@@ -60,8 +61,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use anchor::{MAX_TRUST_ANCHOR_ID_BYTES, TrustAnchorId};
 pub use cert::{
-    ID_ALG_MTC_PROOF_OID, MtcCertParams, ParsedMtc, TrustAnchors, TrustedCosigner, VerifiedMtc,
-    build_standalone_cert, parse_mtc, verify_standalone_mtc,
+    ID_ALG_MTC_PROOF_OID, MtcCertParams, ParsedMtc, RevokedRange, TrustAnchors, TrustedCosigner,
+    TrustedSubtree, VerifiedMtc, build_standalone_cert, parse_mtc, verify_standalone_mtc,
 };
 pub use cosign::{COSIGN_LABEL, CosignedSubtree, OID_NAME_PREFIX, sign_mldsa65, verify_mldsa65};
 pub use entry::{MtcLogEntry, MtcLogEntryExtension, MtcLogEntryType, TbsCertificateLogEntry};

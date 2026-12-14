@@ -25,7 +25,7 @@ use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use crate::mtc::anchor::TrustAnchorId;
 use crate::mtc::cert::{
     ID_ALG_MTC_PROOF_OID, InspectedMtc, TrustAnchors, TrustedCosigner, VerifiedMtc, inspect_mtc,
-    parse_spki, verify_standalone_mtc,
+    parse_spki, split_log_id, verify_standalone_mtc,
 };
 use crate::mtc::cosign::{oid_name, verify_mldsa65_raw};
 use crate::mtc::der;
@@ -529,6 +529,11 @@ TRUST ANCHORS:
   --anchors-dir, --log-id and --cosigner, the directory's quorum applies unless
   --quorum is given. --verify-cert looks for a test-pki/ directory on disk
   before it uses the built-in anchors.
+  The CA ID is the log ID without its last two arcs (0 and the log number). An
+  MTC is accepted only from that one log, with the CA ID as its issuer, and with
+  a valid cosignature from the CA cosigner, whose ID is the CA ID, besides the
+  quorum. Anchors in which no cosigner has the CA ID, as after --cosigner with
+  another ID alone or --log-id of another CA, are a configuration error.
 
 EXAMPLES:
   mtc-client https://www.cloudflare.com
@@ -1296,7 +1301,9 @@ fn read_bounded(
     }
 }
 
-fn load_anchors_from_dir(dir: &Path) -> Result<(TrustAnchors, String), String> {
+/// The trust anchors in `<dir>/anchors.txt`, with the log ID they were built from and the
+/// path of the file.
+fn load_anchors_from_dir(dir: &Path) -> Result<(TrustAnchors, TrustAnchorId, String), String> {
     let anchors_path = dir.join("anchors.txt");
     let txt = fs::read_to_string(&anchors_path)
         .map_err(|e| format!("failed to read {}: {e}", anchors_path.display()))?;
@@ -1305,35 +1312,40 @@ fn load_anchors_from_dir(dir: &Path) -> Result<(TrustAnchors, String), String> {
     let key_spec = key_path.to_string_lossy().into_owned();
     let public_key = load_key_bytes(&key_spec)?;
     let anchors = TrustAnchors::new(
-        parsed.log_id,
+        parsed.log_id.clone(),
         vec![TrustedCosigner {
             id: parsed.cosigner_id,
             public_key,
         }],
         parsed.quorum,
     )
-    .map_err(|e| format!("invalid anchors in {}: {e}", anchors_path.display()))?;
-    Ok((anchors, anchors_path.display().to_string()))
+    .map_err(|e| {
+        let context = format!("invalid anchors in {}", anchors_path.display());
+        anchor_config_error(&context, &parsed.log_id, e)
+    })?;
+    Ok((anchors, parsed.log_id, anchors_path.display().to_string()))
 }
 
+/// The trust anchors built into the binary, with the log ID they were built from and their
+/// source.
 #[cfg(has_embedded_test_pki)]
-fn load_embedded_anchors() -> Result<(TrustAnchors, String), String> {
+fn load_embedded_anchors() -> Result<(TrustAnchors, TrustAnchorId, String), String> {
     let parsed = parse_anchors_txt(EMBEDDED_ANCHORS_TXT)?;
     let public_key = extract_mldsa65_pub_from_spki(EMBEDDED_COSIGNER_PUB_DER)?;
     let anchors = TrustAnchors::new(
-        parsed.log_id,
+        parsed.log_id.clone(),
         vec![TrustedCosigner {
             id: parsed.cosigner_id,
             public_key,
         }],
         parsed.quorum,
     )
-    .map_err(|e| format!("invalid embedded test-pki anchors: {e}"))?;
-    Ok((anchors, "embedded test-pki".to_string()))
+    .map_err(|e| anchor_config_error("invalid embedded test-pki anchors", &parsed.log_id, e))?;
+    Ok((anchors, parsed.log_id, "embedded test-pki".to_string()))
 }
 
 #[cfg(not(has_embedded_test_pki))]
-fn load_embedded_anchors() -> Result<(TrustAnchors, String), String> {
+fn load_embedded_anchors() -> Result<(TrustAnchors, TrustAnchorId, String), String> {
     Err("no test-pki/ directory found on disk and no embedded test-pki compiled in; pass --anchors-dir, --log-id + --cosigner, or --inspect".into())
 }
 
@@ -1359,7 +1371,8 @@ fn discover_test_pki_dir() -> Option<PathBuf> {
         .find(|p| p.join("anchors.txt").is_file())
 }
 
-fn describe_anchors(anchors: &TrustAnchors, source: &str) -> String {
+/// The description of `anchors`, built from the log ID `log_id`, for the report.
+fn describe_anchors(log_id: &TrustAnchorId, anchors: &TrustAnchors, source: &str) -> String {
     let cosigner_ids: Vec<String> = anchors
         .cosigners
         .iter()
@@ -1367,18 +1380,44 @@ fn describe_anchors(anchors: &TrustAnchors, source: &str) -> String {
         .collect();
     format!(
         "{source} (log={}, cosigners=[{}], quorum={})",
-        anchors.log_id.to_oid_dotted(),
+        log_id.to_oid_dotted(),
         cosigner_ids.join(", "),
         anchors.quorum
     )
 }
 
+/// The error `e` of `TrustAnchors::new` for the log `log_id`, after `context`, saying what is
+/// wrong with the configuration; `TrustAnchors::new` gives `MtcError::InvalidConfig` only
+/// when no cosigner has the CA ID.
+fn anchor_config_error(context: &str, log_id: &TrustAnchorId, e: MtcError) -> String {
+    match (e, split_log_id(log_id)) {
+        (MtcError::InvalidConfig, Ok((ca_id, _))) => format!(
+            "{context}: no cosigner has the CA ID {} of the log ID {}; the CA cosigner, whose ID is the CA ID of the log ID, must be among the cosigners",
+            ca_id.to_oid_dotted(),
+            log_id.to_oid_dotted()
+        ),
+        (e, _) => format!("{context}: {e}"),
+    }
+}
+
+/// The trust anchors of the log `log_id` from the anchor options, by `TrustAnchors::new`.
+/// The error says what is wrong with the configuration.
+fn anchors_from_options(
+    log_id: &TrustAnchorId,
+    cosigners: Vec<TrustedCosigner>,
+    quorum: usize,
+) -> Result<TrustAnchors, String> {
+    TrustAnchors::new(log_id.clone(), cosigners, quorum)
+        .map_err(|e| anchor_config_error("invalid trust anchor configuration", log_id, e))
+}
+
 fn apply_cli_overrides(
     args: &Args,
     base: TrustAnchors,
+    base_log_id: TrustAnchorId,
     mut source: String,
 ) -> Result<(TrustAnchors, String), String> {
-    let mut log_id = base.log_id;
+    let mut log_id = base_log_id;
     let mut cosigners = base.cosigners;
     let mut quorum = base.quorum;
     let mut overridden = Vec::new();
@@ -1410,9 +1449,8 @@ fn apply_cli_overrides(
         }
     }
 
-    let anchors = TrustAnchors::new(log_id, cosigners, quorum)
-        .map_err(|e| format!("invalid trust anchor configuration: {e}"))?;
-    let desc = describe_anchors(&anchors, &source);
+    let anchors = anchors_from_options(&log_id, cosigners, quorum)?;
+    let desc = describe_anchors(&log_id, &anchors, &source);
     Ok((anchors, desc))
 }
 
@@ -1426,9 +1464,8 @@ fn resolve_direct_cli_anchors(args: &Args) -> Result<Option<(TrustAnchors, Strin
             cosigners.push(TrustedCosigner { id, public_key });
         }
         let quorum = args.quorum.unwrap_or(1);
-        let anchors = TrustAnchors::new(log_id, cosigners, quorum)
-            .map_err(|e| format!("invalid trust anchor configuration: {e}"))?;
-        let desc = describe_anchors(&anchors, "CLI flags");
+        let anchors = anchors_from_options(&log_id, cosigners, quorum)?;
+        let desc = describe_anchors(&log_id, &anchors, "CLI flags");
         return Ok(Some((anchors, desc)));
     }
     Ok(None)
@@ -1446,14 +1483,14 @@ fn resolve_offline_anchors(args: &Args) -> Result<(Option<TrustAnchors>, String)
     if let Some((anchors, desc)) = resolve_direct_cli_anchors(args)? {
         return Ok((Some(anchors), desc));
     }
-    let (base, source) = if let Some(dir) = &args.anchors_dir {
+    let (base, base_log_id, source) = if let Some(dir) = &args.anchors_dir {
         load_anchors_from_dir(dir)?
     } else if let Some(dir) = discover_test_pki_dir() {
         load_anchors_from_dir(&dir)?
     } else {
         load_embedded_anchors()?
     };
-    let (anchors, desc) = apply_cli_overrides(args, base, source)?;
+    let (anchors, desc) = apply_cli_overrides(args, base, base_log_id, source)?;
     Ok((Some(anchors), desc))
 }
 
@@ -1465,14 +1502,14 @@ fn resolve_network_anchors(args: &Args) -> Result<Option<(TrustAnchors, String)>
     if let Some(direct) = resolve_direct_cli_anchors(args)? {
         return Ok(Some(direct));
     }
-    let (base, source) = if let Some(dir) = &args.anchors_dir {
+    let (base, base_log_id, source) = if let Some(dir) = &args.anchors_dir {
         load_anchors_from_dir(dir)?
     } else if args.inspect || !cfg!(has_embedded_test_pki) {
         return Ok(None);
     } else {
         load_embedded_anchors()?
     };
-    apply_cli_overrides(args, base, source).map(Some)
+    apply_cli_overrides(args, base, base_log_id, source).map(Some)
 }
 
 fn print_inspected(insp: &InspectedMtc) {
@@ -1890,9 +1927,11 @@ mod tests {
         let (anchors, desc) = resolve_network_anchors(&network_args(None))
             .expect("network anchors")
             .expect("anchors present");
-        let (built_in, source) = load_embedded_anchors().expect("embedded test-pki anchors");
-        assert_eq!(desc, describe_anchors(&built_in, &source));
-        assert_eq!(anchors.log_id, built_in.log_id);
+        let (built_in, built_in_log_id, source) =
+            load_embedded_anchors().expect("embedded test-pki anchors");
+        assert_eq!(desc, describe_anchors(&built_in_log_id, &built_in, &source));
+        assert_eq!(anchors.ca_id, built_in.ca_id);
+        assert_eq!(anchors.revoked_ranges, built_in.revoked_ranges);
         assert_eq!(anchors.cosigners.len(), 1);
         assert_eq!(anchors.cosigners[0].id, built_in.cosigners[0].id);
         assert_eq!(
@@ -2311,8 +2350,9 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
     #[cfg(has_embedded_test_pki)]
     #[test]
     fn shipped_test_pki_verifies_with_default_anchors() {
-        let (anchors, _) = load_embedded_anchors().expect("embedded test-pki anchors");
-        assert_eq!(anchors.log_id.to_oid_dotted(), "32473.100.0.1");
+        let (anchors, log_id, _) = load_embedded_anchors().expect("embedded test-pki anchors");
+        assert_eq!(log_id.to_oid_dotted(), "32473.100.0.1");
+        assert_eq!(anchors.ca_id.to_oid_dotted(), "32473.100");
         assert_eq!(anchors.cosigners.len(), 1);
         assert_eq!(anchors.cosigners[0].id.to_oid_dotted(), "32473.100");
         assert_eq!(anchors.cosigners[0].public_key.len(), 1952);
@@ -2353,12 +2393,38 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
             timeout_secs: 10,
             insecure_skip_tls_sig: false,
         };
-        let (anchors, _) = resolve_offline_anchors(&args).expect("manual override anchors");
+        let (anchors, desc) = resolve_offline_anchors(&args).expect("manual override anchors");
         let anchors = anchors.expect("anchors present");
-        assert_eq!(anchors.log_id.to_oid_dotted(), "32473.100.0.1");
+        assert!(desc.contains("log=32473.100.0.1,"), "{desc}");
+        assert_eq!(anchors.ca_id.to_oid_dotted(), "32473.100");
         assert_eq!(anchors.cosigners[0].id.to_oid_dotted(), "32473.100");
         let cert = include_bytes!("../../test-pki/mtc.der");
         verify_standalone_mtc(cert, &anchors).expect("override anchors verify sample MTC");
+    }
+
+    #[test]
+    fn an_override_that_leaves_no_ca_cosigner_is_a_configuration_error() {
+        let expected = "invalid trust anchor configuration: no cosigner has the CA ID 32473.100 of the log ID 32473.100.0.1; the CA cosigner, whose ID is the CA ID of the log ID, must be among the cosigners";
+        // --log-id with --cosigner of another ID; the key is inline hex.
+        let mut args = network_args(None);
+        args.log_id = Some("32473.100.0.1".to_string());
+        args.cosigners = vec![("32473.1".to_string(), "00112233".to_string())];
+        let err = resolve_network_anchors(&args)
+            .map(|_| ())
+            .expect_err("no cosigner has the CA ID");
+        assert_eq!(err, expected);
+        let err = resolve_offline_anchors(&args)
+            .map(|_| ())
+            .expect_err("no cosigner has the CA ID");
+        assert_eq!(err, expected);
+        // --cosigner of another ID alone, over the built-in anchors.
+        if cfg!(has_embedded_test_pki) {
+            args.log_id = None;
+            let err = resolve_network_anchors(&args)
+                .map(|_| ())
+                .expect_err("no cosigner has the CA ID");
+            assert_eq!(err, expected);
+        }
     }
 
     #[test]

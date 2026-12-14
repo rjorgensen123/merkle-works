@@ -14,9 +14,62 @@ semantic versioning.
   whose value is the ID as a RELATIVE-OID (draft-ietf-tls-trust-anchor-ids §4.1). The
   issuer of an MTC, in its log entry and in the certificate, is its log's CA ID in this form
   (draft-ietf-plants-merkle-tree-certs-09 §5.2.1, §6.2).
+- `TrustAnchors` holds the relying party's configuration of
+  draft-ietf-plants-merkle-tree-certs-09 §7.1, with the new fields `ca_id` (the CA ID),
+  `revoked_ranges` (§7.5) and `trusted_subtrees` (§7.4) beside `cosigners` and `quorum`.
+- `RevokedRange { first, last }`: a revoked range of serial numbers, both ends included, so a
+  range can reach 2^64-1. `TrustedSubtree { log_number, start, end, hash }`: a trusted
+  subtree of one of the CA's logs. Both are in `cert` and re-exported at the crate root.
+- `TrustAnchors::for_ca(ca_id, cosigners, quorum)` builds the configuration for a CA, with no
+  revoked ranges and no trusted subtrees. `TrustAnchors::with_revoked_ranges` and
+  `TrustAnchors::with_trusted_subtrees` append to it; they refuse with
+  `MtcError::InvalidConfig` a range whose `first` is above its `last`, and a trusted subtree
+  with log number 0, with `start` not below `end`, or that is not a valid subtree by
+  `is_valid_subtree`.
+- `VerifiedMtc` has the new fields `issuer_der`, `validity_der` and `extensions_der`, as in
+  `ParsedMtc`, `verified_cosigners` (the configured cosigners whose signatures over the
+  subtree were valid; empty when a trusted subtree verified the certificate) and
+  `trusted_subtree`.
+- `MtcError::Revoked` (the serial number is in a revoked range), `MtcError::IssuerMismatch`
+  (the issuer is not the configured CA ID as a distinguished name) and
+  `MtcError::CaCosignatureMissing` (no valid signature by the CA cosigner).
 
 ### Changed
 
+- `verify_standalone_mtc` makes the checks of draft-ietf-plants-merkle-tree-certs-09 §7.2:
+  steps 4, 5, 6, 11 and 12 run in the draft's order, after the certificate is parsed. A
+  serial number in one of the configured revoked ranges is `MtcError::Revoked` (step 4). When the log number,
+  start and end of the certificate's subtree equal those of a configured trusted subtree,
+  an equal subtree hash verifies the certificate without its cosignatures, and an unequal
+  one is `MtcError::InvalidProof` (step 11). Before, the configuration had no revoked ranges
+  and no trusted subtrees.
+- `verify_standalone_mtc` requires the certificate's issuer to be the configured CA ID as a
+  distinguished name (`TrustAnchorId::to_name_der`), byte for byte, and builds the log ID
+  that the cosignatures cover from the CA ID and the log number of the serial number
+  (draft §7.2 step 6, §5.2). A certificate with any other issuer no longer verifies:
+  `MtcError::IssuerMismatch`. Before, the issuer was compared with nothing, and the log ID
+  was taken from the configuration, of which only the last arc was compared with the log
+  number.
+- `verify_standalone_mtc` requires a valid signature by the CA cosigner, the configured
+  cosigner whose ID is the CA ID (draft §5.4, §7.3), besides the quorum of valid signatures by
+  configured cosigners. A certificate without one no longer verifies:
+  `MtcError::CaCosignatureMissing`, checked after `MtcError::UntrustedCosigner` and
+  `MtcError::QuorumNotMet`, which keep their meaning. Before, valid signatures by any
+  configured cosigners that reached the quorum were enough.
+- `TrustAnchors`: the field `log_id` is replaced by `ca_id`. `TrustAnchors::new(log_id,
+  cosigners, quorum)` takes the CA ID from the log ID, which must be the CA ID, `0` and a log
+  number from 1 to 65535, else `MtcError::InvalidAnchor`, and revokes every serial number
+  outside that log: below `log_number << 48`, and from `(log_number + 1) << 48` up, except
+  for log 65535. A certificate from another log of the CA is `MtcError::Revoked`. Before,
+  `new` accepted any log ID, and a certificate from another log was
+  `MtcError::InvalidCertificate`. `TrustAnchors::new`, `TrustAnchors::for_ca` and
+  `verify_standalone_mtc` refuse a configuration without the CA cosigner among the
+  cosigners with `MtcError::InvalidConfig` (draft §5.4, §7.3); before, any cosigners were
+  accepted. Before it reads the certificate, `verify_standalone_mtc` also refuses with
+  `MtcError::InvalidConfig` a revoked range or a trusted subtree that
+  `TrustAnchors::with_revoked_ranges` or `TrustAnchors::with_trusted_subtrees` would refuse,
+  since the fields are public and an entry put into them directly is not to be without
+  effect. `TrustAnchors` and `VerifiedMtc` are `#[non_exhaustive]`.
 - `test-httpserver`: the demo server's settings are read from `test-httpserver/server.conf`
   instead of constants in the source, so that changing them needs no change to the code:
   `hostname` (was `SERVER_NAME`), `address` and `port` (was `BIND_ADDR`) and
@@ -149,10 +202,10 @@ semantic versioning.
   `Z` were ignored.
 - `TrustAnchorId::to_oid_dotted` gives the exact decimal value of every arc, whatever its
   width, and `TrustAnchorId::from_oid_dotted` accepts an arc of any width as long as the
-  binary form stays within `MAX_TRUST_ANCHOR_ID_BYTES`. `verify_standalone_mtc` compares the
-  log ID's last arc with the log number at its full width: an arc outside 1 to 65535 does
-  not match, and the result is `MtcError::InvalidCertificate`, as for any other mismatch.
-  The crate sets no upper bound on an arc, so none is cut. Before, `to_oid_dotted` kept only
+  binary form stays within `MAX_TRUST_ANCHOR_ID_BYTES`. `TrustAnchors::new` reads the log
+  number from the log ID's last arc at its full width: an arc outside 1 to 65535 is no log
+  number, and `new` refuses the log ID with `MtcError::InvalidAnchor`. The crate sets no
+  upper bound on an arc, so none is cut. Before, `to_oid_dotted` kept only
   the low 64 bits of an arc, while `from_binary` accepts arcs up to 224 bits wide: two
   different IDs such as `83 81 81 81 81 81 81 81 81 01` and `81 81 81 81 81 81 81 81 81 01`
   gave the same dotted text, and with it the same name in the bytes a cosignature is made

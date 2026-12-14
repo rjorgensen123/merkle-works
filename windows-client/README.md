@@ -30,8 +30,14 @@ certificate `signatureAlgorithm`:
      the serial rule `(log_number << 48) | index`, and decodes `MTCProof` with strict
      cosigner ordering.
   3. Reconstructs `TBSCertificateLogEntry` and `MTCLogEntry`, evaluates the RFC 9162
-     SHA-256 Merkle inclusion proof to the subtree hash, verifies ML-DSA-65 cosignatures
-     over `CosignedSubtree` (`subtree/v1\n\0`, timestamp `0`), and enforces the quorum.
+     SHA-256 Merkle inclusion proof to the subtree hash, refuses a serial number outside
+     the configured log (every other log of the CA is revoked), and requires the issuer
+     to be the CA ID as a distinguished name, byte for byte
+     (draft-ietf-plants-merkle-tree-certs-09 §7.2 steps 4 to 6). It then verifies
+     ML-DSA-65 cosignatures over `CosignedSubtree` (`subtree/v1\n\0`, timestamp `0`), with
+     the log ID built from the CA ID and the serial's log number, requires a valid
+     cosignature from the CA cosigner, whose ID is the CA ID, and enforces the quorum
+     (§7.2 step 12, §7.3).
   4. Checks that the subject commonName equals the server name (the `--sni` value, or
      else the target host), compared without regard to ASCII case.
   5. Checks that the current time lies between `notBefore` and `notAfter`, both
@@ -59,7 +65,11 @@ client does not fetch them from the server it verifies. A connection uses, in th
    to another machine.
 
 `--log-id`, `--cosigner` and `--quorum` replace the matching field of the anchors from
-`--anchors-dir` or the built-in ones. A binary built without `test-pki/` has no built-in
+`--anchors-dir` or the built-in ones. The CA ID is the log ID without its last two arcs
+(`0` and the log number), and the CA cosigner, whose ID is the CA ID, must be among the
+cosigners: anchors without it, as after `--cosigner` with another ID alone or `--log-id`
+of another CA, are a configuration error, and the client exits with an error that says
+so. A binary built without `test-pki/` has no built-in
 anchors: given no anchor option, it verifies an X.509 host as usual and refuses a Merkle Tree
 Certificate. `--verify-cert` looks for a `test-pki/` directory near the working directory and
 the binary before it uses the built-in anchors.

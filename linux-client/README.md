@@ -11,7 +11,9 @@ the crate builds on. It exists to prove the crate works for an external client o
 - **Type:** Rust CLI binary (`mtc-linux-client`), blocking std I/O + rustls (aws-lc-rs)
 - **License:** MIT or Apache-2.0, at your choice
 - **Implements:** standalone MTC verification through `mtc-works` (`parse_mtc`,
-  `verify_standalone_mtc` — serial rule, inclusion proof, cosigner quorum), plus the
+  `verify_standalone_mtc` — the serial numbers of other logs than the one in `anchors.txt`
+  revoked, serial rule, issuer is the CA ID, inclusion proof, the CA cosigner's signature
+  and the cosigner quorum), plus the
   relying-party checks the draft leaves to the caller (draft §7.2): subject-CN name
   binding and the validity window
 - **Repository:** [https://github.com/rjorgensen123/merkle-works](https://github.com/rjorgensen123/merkle-works)
@@ -56,7 +58,9 @@ server it verifies. They are either
   place of the built-in anchors.
 
 `anchors.txt` holds log_id, cosigner_id and quorum; `cosigner-pub.der` is the SPKI wrapping
-the raw 1952-byte ML-DSA-65 public key.
+the raw 1952-byte ML-DSA-65 public key. The cosigner must be the CA cosigner, whose ID is the
+CA ID: the log ID without its last two arcs. Anchors with another cosigner are refused with
+an error that says so.
 
 ## Build and test
 

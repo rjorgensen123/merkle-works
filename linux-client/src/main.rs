@@ -5,12 +5,14 @@
 //! Three modes:
 //! - `demo`  — our own files: the demo trust anchors built into the binary from the
 //!   repository's `test-pki/` at build time, or those in `--anchors-dir`; then a verified
-//!   TLS connection checking the standalone MTC (cosigner quorum), the subject CN against
-//!   the SNI name, and the validity window.
+//!   TLS connection checking the standalone MTC (revoked serial ranges, issuer is the CA ID,
+//!   inclusion proof, the CA cosigner's signature and the cosigner quorum), the subject CN
+//!   against the SNI name, and the validity window.
 //! - `mtc`   — any host on the internet: reads the presented certificate; if it is an
-//!   MTC (id-alg-mtcProof) it parses and shows the proof and verifies cosignatures against
-//!   the same trust anchors; if not, verifies it as X.509 against the system root store
-//!   as `x509` does (chain, server name, validity time), and shows the X.509 view.
+//!   MTC (id-alg-mtcProof) it parses and shows the proof and verifies the MTC with the crate,
+//!   as above, against the same trust anchors; if not, verifies it as X.509 against the
+//!   system root store as `x509` does (chain, server name, validity time), and shows the
+//!   X.509 view.
 //! - `x509`  — plain certificate: HTTPS GET verified against the system root store,
 //!   printing the certificate chain.
 
@@ -21,7 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use merkle_works::{
-    MAX_SUBTREE_INDEX, ParsedMtc, TrustAnchorId, TrustAnchors, TrustedCosigner, VerifiedMtc,
+    MAX_SUBTREE_INDEX, MtcError, ParsedMtc, TrustAnchorId, TrustAnchors, TrustedCosigner,
+    VerifiedMtc,
 };
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -386,9 +389,13 @@ fn extract_mldsa65_pub_from_spki(spki_der: &[u8]) -> Result<Vec<u8>, String> {
     Ok(key.to_vec())
 }
 
+/// The trust anchors in `anchors_txt` and `cosigner_pub_der`. The one cosigner must be the CA
+/// cosigner of the log ID, whose ID is the CA ID (draft §5.4); the error says so when it is
+/// not.
 fn build_anchors(anchors_txt: &str, cosigner_pub_der: &[u8]) -> Result<TrustAnchors, String> {
     let (log_id, cosigner_id, quorum) = parse_anchors_txt(anchors_txt)?;
     let public_key = extract_mldsa65_pub_from_spki(cosigner_pub_der)?;
+    let (log, cosigner) = (log_id.to_oid_dotted(), cosigner_id.to_oid_dotted());
     TrustAnchors::new(
         log_id,
         vec![TrustedCosigner {
@@ -397,7 +404,19 @@ fn build_anchors(anchors_txt: &str, cosigner_pub_der: &[u8]) -> Result<TrustAnch
         }],
         quorum,
     )
-    .map_err(|e| format!("anchors: {e}"))
+    .map_err(|e| {
+        // With one cosigner and quorum 1, the configuration rule that fails is the CA
+        // cosigner's.
+        if e == MtcError::InvalidConfig && quorum == 1 {
+            format!(
+                "anchors: {e}: the cosigner {cosigner} is not the CA cosigner of the log ID \
+                 {log}; the CA cosigner, whose ID is the CA ID (the log ID without its last \
+                 two arcs), must be among the cosigners"
+            )
+        } else {
+            format!("anchors: {e}")
+        }
+    })
 }
 
 fn load_anchors_from_dir(dir: &Path) -> Result<TrustAnchors, String> {
@@ -1153,6 +1172,23 @@ mod tests {
         assert!(merkle_works::verify_standalone_mtc(EMBEDDED_MTC_DER, &bad).is_err());
     }
 
+    #[test]
+    fn anchors_whose_cosigner_is_not_the_ca_cosigner_are_an_error_that_says_so() {
+        // Log ID 32473.100.0.1, cosigner ID 32473.1.
+        let text = "log_id = 32473.100.0.1\ncosigner_id = 32473.1\nquorum = 1\n";
+        let Err(err) = build_anchors(text, EMBEDDED_COSIGNER_PUB_DER) else {
+            panic!("a cosigner other than the CA cosigner must be refused");
+        };
+        assert!(
+            err.contains("the cosigner 32473.1 is not the CA cosigner of the log ID 32473.100.0.1"),
+            "{err}"
+        );
+        assert!(
+            err.contains("the CA cosigner, whose ID is the CA ID"),
+            "{err}"
+        );
+    }
+
     /// The arguments of `demo` with the default target and `anchors_dir` as `--anchors-dir`.
     fn demo_args(anchors_dir: Option<PathBuf>) -> Args {
         Args {
@@ -1172,7 +1208,11 @@ mod tests {
         let (anchors, source) = resolve_anchors(&demo_args(None)).unwrap();
         assert_eq!(source, "embedded test-pki/ copy");
         let (log_id, cosigner_id, quorum) = parse_anchors_txt(EMBEDDED_ANCHORS_TXT).unwrap();
-        assert_eq!(anchors.log_id, log_id);
+        // The CA ID is the log ID without its last two arcs, `0` and the log number 1.
+        assert_eq!(
+            format!("{}.0.1", anchors.ca_id.to_oid_dotted()),
+            log_id.to_oid_dotted()
+        );
         assert_eq!(anchors.cosigners.len(), 1);
         assert_eq!(anchors.cosigners[0].id, cosigner_id);
         assert_eq!(

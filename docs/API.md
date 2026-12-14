@@ -25,7 +25,7 @@ applies from, in the module sections below.
 
 ```rust
 pub use anchor::{TrustAnchorId, MAX_TRUST_ANCHOR_ID_BYTES};
-pub use cert::{build_standalone_cert, parse_mtc, verify_standalone_mtc, MtcCertParams, ParsedMtc, TrustedCosigner, TrustAnchors, VerifiedMtc, ID_ALG_MTC_PROOF_OID};
+pub use cert::{build_standalone_cert, parse_mtc, verify_standalone_mtc, MtcCertParams, ParsedMtc, RevokedRange, TrustedCosigner, TrustedSubtree, TrustAnchors, VerifiedMtc, ID_ALG_MTC_PROOF_OID};
 pub use cosign::{sign_mldsa65, verify_mldsa65, CosignedSubtree, COSIGN_LABEL, OID_NAME_PREFIX};
 pub use entry::{MtcLogEntry, MtcLogEntryExtension, MtcLogEntryType, TbsCertificateLogEntry};
 pub use error::MtcError;
@@ -339,6 +339,9 @@ pub enum MtcError {
     InvalidAnchor,
     InvalidConfig, // from version 0.1.4-rc1
     SigningFailed, // from version 0.1.4-rc1
+    Revoked, // the serial number is in a revoked range (draft §7.5); not released yet
+    IssuerMismatch, // the issuer is not the configured CA ID as a distinguished name; not released yet
+    CaCosignatureMissing, // no valid signature by the CA cosigner (draft §7.3); not released yet
 }
 ```
 
@@ -434,18 +437,66 @@ pub struct TrustedCosigner {
 }
 ```
 
+### `RevokedRange`
+
+Applies from the next release; not released yet.
+
+A revoked range of serial numbers (draft §7.5), from `first` to `last`, both included.
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokedRange {
+    pub first: u64,
+    pub last: u64,
+}
+```
+
+### `TrustedSubtree`
+
+Applies from the next release; not released yet.
+
+A trusted subtree (draft §7.4): the subtree `[start, end)` of the CA's log `log_number`, and
+its hash.
+
+```rust
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedSubtree {
+    pub log_number: u16,
+    pub start: u64,
+    pub end: u64,
+    pub hash: Hash,
+}
+```
+
 ### `TrustAnchors`
 
 Applies from version 0.1.0.
 
+The relying party's configuration for one CA (draft §7.1). The next release has the
+field `ca_id` in place of `log_id`. `for_ca` and `new` refuse with `InvalidConfig` a quorum of 0 or
+above the cosigner count, and a configuration without the CA cosigner, the cosigner whose ID
+is the CA ID (draft §5.4). `new` takes the CA ID from a log ID (the CA ID, `0`, and a log
+number from 1 to 65535; otherwise `InvalidAnchor`) and revokes every serial number outside
+that log: the range below `log_number << 48`, and the range from `(log_number + 1) << 48` up,
+which log 65535 does not have. `for_ca` has no revoked ranges and no trusted subtrees.
+`with_revoked_ranges` and `with_trusted_subtrees` append, and refuse with `InvalidConfig` a
+range whose `first` is above its `last`, and a trusted subtree with log number 0, with
+`start` not below `end`, or that is not a valid subtree by `is_valid_subtree`.
+
 ```rust
+#[non_exhaustive] // not released yet
 pub struct TrustAnchors {
-    pub log_id: TrustAnchorId,
+    pub ca_id: TrustAnchorId, // not released yet
     pub cosigners: Vec<TrustedCosigner>,
     pub quorum: usize,
+    pub revoked_ranges: Vec<RevokedRange>, // not released yet
+    pub trusted_subtrees: Vec<TrustedSubtree>, // not released yet
 }
 impl TrustAnchors {
-    pub fn new(log_id: TrustAnchorId, cosigners: Vec<TrustedCosigner>, quorum: usize) -> Result<Self, MtcError>;
+    pub fn for_ca(ca_id: TrustAnchorId, cosigners: Vec<TrustedCosigner>, quorum: usize) -> Result<Self, MtcError>; // not released yet
+    pub fn new(log_id: TrustAnchorId, cosigners: Vec<TrustedCosigner>, quorum: usize) -> Result<Self, MtcError>; // the CA ID and the revoked ranges from the log ID; not released yet
+    pub fn with_revoked_ranges(self, ranges: Vec<RevokedRange>) -> Result<Self, MtcError>; // not released yet
+    pub fn with_trusted_subtrees(self, subtrees: Vec<TrustedSubtree>) -> Result<Self, MtcError>; // not released yet
 }
 ```
 
@@ -453,13 +504,23 @@ impl TrustAnchors {
 
 Applies from version 0.1.0.
 
+`verified_cosigners` holds the IDs of the configured cosigners whose signatures over the
+subtree were valid, in the order of the proof, and is empty when a trusted subtree verified
+the certificate; `trusted_subtree` says whether one did.
+
 ```rust
+#[non_exhaustive] // not released yet
 pub struct VerifiedMtc {
     pub subject_der: Vec<u8>,
     pub spki_der: Vec<u8>,
     pub serial: u64,
     pub log_number: u16,
     pub index: u64,
+    pub issuer_der: Vec<u8>, // not released yet
+    pub validity_der: Vec<u8>, // not released yet
+    pub extensions_der: Option<Vec<u8>>, // not released yet
+    pub verified_cosigners: Vec<TrustAnchorId>, // not released yet
+    pub trusted_subtree: bool, // not released yet
 }
 ```
 
@@ -469,8 +530,24 @@ Applies from version 0.1.0.
 
 ```rust
 pub fn verify_standalone_mtc(cert_der: &[u8], anchors: &TrustAnchors) -> Result<VerifiedMtc, MtcError>;
-// Note: replaces only the signature-verification part of X.509 path validation (draft
-// §7.2) — the relying party must still check expiry and bind the subject name.
-// Unrecognized cosigner IDs are ignored; an invalid cosignature from a trusted cosigner
-// does not count toward the quorum but does not abort verification either.
+// Note: makes the checks of draft §7.2; steps 4, 5, 6, 11 and 12 run in the draft's order,
+// after the certificate is parsed. Before the certificate is read, the rules of the constructors and
+// of `with_revoked_ranges` and `with_trusted_subtrees`, applied to every configured entry
+// (InvalidConfig). Steps 1-3: parse. Step 4: a serial number in a revoked range (Revoked).
+// Step 5: log number 0 (InvalidCertificate). Step 6: the issuer must be the CA ID as a
+// distinguished name, byte for byte (IssuerMismatch); the log ID is built from the CA ID and
+// the log number. Steps 7-10: the index must lie in the subtree (InvalidCertificate), which
+// must be a valid subtree (InvalidProof); the log entry is rebuilt from the certificate and
+// the inclusion proof evaluated to the subtree hash. Step 11: a
+// trusted subtree with the same log number, start and end (the first such entry decides):
+// an equal hash is success without cosignatures, an unequal one InvalidProof. Step 12: no
+// cosignature by a configured cosigner (UntrustedCosigner), fewer valid ones than the quorum
+// (QuorumNotMet), no valid one by the CA cosigner (CaCosignatureMissing). Unrecognized
+// cosigner IDs are ignored; an invalid cosignature from a configured cosigner does not
+// count but does not abort either. Not released yet.
+// It replaces only the signature-verification part of X.509 path validation (draft §7.2).
+// Left to the caller: the validity time, the name (subject and subjectAltName), key usage,
+// extended key usage, basicConstraints, critical extensions, whether the subject public key
+// algorithm is acceptable, any revocation beyond the configured ranges, and, for trusted
+// subtrees, the assurance draft §7.4 requires before one is configured.
 ```

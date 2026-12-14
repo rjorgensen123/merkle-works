@@ -34,6 +34,12 @@ independently of the root crate.
   the handshake signature checked against its own key, so a peer with any self-made
   certificate was accepted and its response printed. `demo` mode rejects a certificate
   that is not an MTC, as before.
+- The MTC verification the client takes from `mtc-works` also requires the certificate's
+  issuer to be the CA ID as a distinguished name, and a valid signature by the CA cosigner,
+  whose ID is the CA ID (draft-ietf-plants-merkle-tree-certs-09 §7.2, §7.3). Anchors whose
+  cosigner is not the CA cosigner of the log ID are refused with an error that says so.
+  Before, the issuer was not checked, valid signatures by the configured cosigners that
+  reached the quorum were enough, and such anchors were accepted.
 
 ### Fixed
 

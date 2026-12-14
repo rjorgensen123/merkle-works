@@ -31,8 +31,10 @@ impl ServerCertVerifier for MtcVerifier {
     ) -> Result<ServerCertVerified, Error> {
         let v = merkle_works::verify_standalone_mtc(end_entity.as_ref(), &self.anchors)
             .map_err(|e| Error::General(format!("MTC verification failed: {e}")))?;
-        // The MTC proves the log binding and cosigner quorum; the relying party still has
-        // to bind the requested name and check the validity window (draft §7.2).
+        // The verification checks the revoked ranges, the issuer against the CA ID, the
+        // inclusion proof into the log, the CA cosigner's signature and the cosigner quorum;
+        // the relying party still has to bind the requested name and check the validity
+        // window (draft §7.2).
         let (cn, not_before, not_after) = derx::cert_cn_and_validity(end_entity.as_ref())
             .ok_or_else(|| Error::General("MTC: cannot parse subject/validity".into()))?;
         let dns = match server_name {
