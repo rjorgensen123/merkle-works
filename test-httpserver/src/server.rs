@@ -51,10 +51,10 @@ fn serve_test_pki(name: &str) -> Option<(&'static str, Vec<u8>)> {
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = mtc::load_config(&mtc::config_file())?;
-    // Share one PKI with the client through the demo-pki.bin file: reuse it if a previous
-    // server run wrote it and its certificate is for the configured host name, issue a fresh
-    // one for the configuration and write it when the file does not exist.
-    let pki = load_or_issue_pki(&mtc::pki_file(), &config, mtc::issue)?;
+    // The certificate and leaf key the issue command wrote to demo-pki.bin, if the certificate
+    // is for the configured host name and verifies against the demo CA's public trust anchors
+    // in test-pki/. The server holds no CA key and issues nothing itself.
+    let pki = load_pki(&mtc::pki_file(), &config, &mtc::test_pki_dir())?;
     let acceptor = tls_acceptor(pki)?;
     let listen_addr = SocketAddr::new(config.address, config.port);
     let listener = TcpListener::bind(listen_addr)
@@ -72,40 +72,36 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Load the demo PKI from `path` and check that its certificate is for the configured host
-/// name, or issue one for the configured host name and validity hours with `issue` and write
-/// it there when the file does not exist. Any other load failure, and a certificate for
-/// another name, is an error, and the file is left untouched.
-fn load_or_issue_pki(
+/// Load the demo PKI from `path` and check its certificate: that it is for the configured host
+/// name, and that it verifies against the demo CA's public trust anchors in `anchors_dir`. The
+/// server issues nothing: a file that does not exist is an error that says how to issue one.
+/// Any other load failure, a certificate for another name, and a certificate that does not
+/// verify, is an error, and the file is left untouched.
+fn load_pki(
     path: &str,
     config: &mtc::ServerConfig,
-    issue: fn(&str, u64) -> Result<mtc::DemoPki, String>,
+    anchors_dir: &str,
 ) -> Result<mtc::DemoPki, Box<dyn std::error::Error>> {
     match mtc::load(path) {
         Ok(pki) => {
             check_certificate_name(pki.mtc_cert.as_ref(), &config.hostname, path)?;
+            let anchors = mtc::load_public_anchors(anchors_dir)?;
+            check_certificate_issuer(pki.mtc_cert.as_ref(), &anchors, path, anchors_dir)?;
             println!("reusing {path} (trust anchors unchanged)");
             Ok(pki)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let pki = issue(&config.hostname, config.validity_hours).map_err(|e| {
-                format!(
-                    "cannot issue a demo PKI with the settings in {}: {e}",
-                    mtc::config_file()
-                )
-            })?;
-            mtc::save(&pki, path)
-                .map_err(|e| format!("cannot write the demo PKI to {path}: {e}"))?;
-            println!("issued a fresh demo PKI into {path}");
-            Ok(pki)
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+            "{path} does not exist; run ./demo-server.sh from the repository root, or run the \
+             issue command, to issue a certificate"
+        )
+        .into()),
         Err(e) => Err(format!("cannot load the demo PKI from {path}: {e}").into()),
     }
 }
 
 /// Check that the subject CN of `cert_der`, the certificate in the PKI file `pki_path`, equals
 /// the configured `hostname`, ASCII case-insensitive. The error gives both names and how to
-/// issue a new PKI.
+/// issue a new certificate.
 fn check_certificate_name(cert_der: &[u8], hostname: &str, pki_path: &str) -> Result<(), String> {
     let (cn, _, _) = derx::cert_cn_and_validity(cert_der)
         .ok_or_else(|| format!("cannot read the subject CN of the certificate in {pki_path}"))?;
@@ -114,12 +110,33 @@ fn check_certificate_name(cert_der: &[u8], hostname: &str, pki_path: &str) -> Re
     }
     Err(format!(
         "the certificate in {pki_path} is issued for '{}', but the host name in {} is '{}'; \
-         to issue a new PKI, delete {pki_path} and run ./demo-server.sh again from the \
-         repository root, or run the issue command",
+         to issue a new certificate from the same CA, delete {pki_path} and run \
+         ./demo-server.sh again from the repository root, or run the issue command",
         cn.escape_debug(),
         mtc::CONFIG_FILE,
         hostname.escape_debug()
     ))
+}
+
+/// Check that `cert_der`, the certificate in the PKI file `pki_path`, verifies as a standalone
+/// MTC against `anchors`, the demo CA's public trust anchors in `anchors_dir`. The error names
+/// the file and says how to issue a new certificate.
+fn check_certificate_issuer(
+    cert_der: &[u8],
+    anchors: &merkle_works::TrustAnchors,
+    pki_path: &str,
+    anchors_dir: &str,
+) -> Result<(), String> {
+    merkle_works::verify_standalone_mtc(cert_der, anchors)
+        .map(drop)
+        .map_err(|e| {
+            format!(
+                "the certificate in {pki_path} is not issued by the demo CA whose trust anchors \
+                 are in {anchors_dir} ({e}); to issue a new certificate from that CA, delete \
+                 {pki_path} and run ./demo-server.sh again from the repository root, or run \
+                 the issue command"
+            )
+        })
 }
 
 /// Build the TLS 1.3 acceptor that presents the PKI's MTC with its leaf key.
@@ -298,10 +315,13 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        LOG_CUT_MARKER, MAX_LOGGED_PEER_TEXT, check_certificate_name, escape_for_log,
-        load_or_issue_pki, serve, serve_test_pki, tls_acceptor,
+        LOG_CUT_MARKER, MAX_LOGGED_PEER_TEXT, check_certificate_issuer, check_certificate_name,
+        escape_for_log, load_pki, serve, serve_test_pki, tls_acceptor,
     };
     use crate::mtc;
+
+    /// The trust anchor directory the tests name; nothing is read from it.
+    const ANCHORS_DIR: &str = "example/test-pki";
 
     /// A configuration for the tests that need one; nothing listens on its address and port.
     fn test_config() -> mtc::ServerConfig {
@@ -329,7 +349,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let acceptor =
-            tls_acceptor(mtc::issue("mtc.test", 24).expect("issue the demo PKI")).unwrap();
+            tls_acceptor(mtc::issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI"))
+                .unwrap();
         let server = tokio::spawn(serve(listener, acceptor, 4, limit));
 
         let started = Instant::now();
@@ -352,7 +373,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let acceptor =
-            tls_acceptor(mtc::issue("mtc.test", 24).expect("issue the demo PKI")).unwrap();
+            tls_acceptor(mtc::issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI"))
+                .unwrap();
         let server = tokio::spawn(serve(listener, acceptor, 1, Duration::from_secs(60)));
 
         // The first connection takes the only place and holds it by sending nothing.
@@ -388,13 +410,7 @@ mod tests {
         let damaged = b"\x10\x00\x00\x00damaged".to_vec();
         std::fs::write(path, &damaged).unwrap();
 
-        let Err(err) = load_or_issue_pki(
-            path,
-            &test_config(),
-            |_: &str, _: u64| -> Result<mtc::DemoPki, String> {
-                panic!("a damaged PKI file must not lead to a new PKI")
-            },
-        ) else {
+        let Err(err) = load_pki(path, &test_config(), ANCHORS_DIR) else {
             panic!("a damaged PKI file must be an error");
         };
         assert!(
@@ -408,23 +424,30 @@ mod tests {
     }
 
     #[test]
-    fn missing_pki_file_leads_to_a_new_pki() {
+    fn missing_pki_file_is_an_error_and_nothing_is_issued() {
         let dir = mtc::scratch_dir("missing-pki");
         let path_buf = dir.join(mtc::PKI_FILE);
         let path = path_buf.to_str().expect("scratch path is UTF-8");
 
-        let pki = load_or_issue_pki(path, &test_config(), mtc::placeholder_pki)
-            .unwrap_or_else(|e| panic!("a missing PKI file must lead to a new PKI: {e}"));
-        let written = mtc::load(path).expect("the new PKI is written to the file");
-        assert_eq!(written.leaf_key_pkcs8, pki.leaf_key_pkcs8);
+        let Err(err) = load_pki(path, &test_config(), ANCHORS_DIR) else {
+            panic!("a missing PKI file must be an error");
+        };
+        let err = err.to_string();
+        assert!(err.contains(path), "error must name the file: {err}");
+        assert!(err.contains("./demo-server.sh"), "{err}");
+        assert!(err.contains("the issue command"), "{err}");
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "the server must not write a PKI file"
+        );
 
-        std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
     fn certificate_for_the_configured_name_is_accepted() {
-        let pki = mtc::issue("mtc.test", 24).expect("issue the demo PKI");
+        let pki = mtc::issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI");
         assert_eq!(
             check_certificate_name(pki.mtc_cert.as_ref(), "mtc.test", "example/demo-pki.bin"),
             Ok(())
@@ -433,7 +456,7 @@ mod tests {
 
     #[test]
     fn certificate_name_is_compared_without_letter_case() {
-        let pki = mtc::issue("mtc.test", 24).expect("issue the demo PKI");
+        let pki = mtc::issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI");
         assert_eq!(
             check_certificate_name(pki.mtc_cert.as_ref(), "MTC.Test", "example/demo-pki.bin"),
             Ok(())
@@ -442,7 +465,7 @@ mod tests {
 
     #[test]
     fn certificate_for_another_name_is_an_error_that_gives_both_names() {
-        let pki = mtc::issue("mtc.test", 24).expect("issue the demo PKI");
+        let pki = mtc::issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI");
         let err = check_certificate_name(
             pki.mtc_cert.as_ref(),
             "example.test",
@@ -453,6 +476,48 @@ mod tests {
         assert!(err.contains("'mtc.test'"), "{err}");
         assert!(err.contains("'example.test'"), "{err}");
         assert!(err.contains("./demo-server.sh"), "{err}");
+    }
+
+    #[test]
+    fn certificate_from_the_demo_ca_is_accepted() {
+        let mut ca = mtc::DemoCa::create().expect("create a CA");
+        let issued = ca.issue("mtc.test", 24).expect("issue a certificate");
+        let anchors = ca.anchors().expect("the CA's trust anchors");
+        assert_eq!(
+            check_certificate_issuer(
+                issued.pki.mtc_cert.as_ref(),
+                &anchors,
+                "example/demo-pki.bin",
+                ANCHORS_DIR
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn certificate_from_another_ca_is_an_error_that_says_how_to_issue_a_new_one() {
+        let mut earlier_ca = mtc::DemoCa::create().expect("create a CA");
+        let issued = earlier_ca
+            .issue("mtc.test", 24)
+            .expect("issue a certificate");
+        let demo_ca = mtc::DemoCa::create().expect("create a CA");
+        let anchors = demo_ca.anchors().expect("the CA's trust anchors");
+        let err = check_certificate_issuer(
+            issued.pki.mtc_cert.as_ref(),
+            &anchors,
+            "example/demo-pki.bin",
+            ANCHORS_DIR,
+        )
+        .expect_err("a certificate from another CA must be refused");
+        assert!(err.contains("example/demo-pki.bin"), "{err}");
+        assert!(
+            err.contains(&format!(
+                "is not issued by the demo CA whose trust anchors are in {ANCHORS_DIR}"
+            )),
+            "{err}"
+        );
+        assert!(err.contains("./demo-server.sh"), "{err}");
+        assert!(err.contains("the issue command"), "{err}");
     }
 
     #[test]

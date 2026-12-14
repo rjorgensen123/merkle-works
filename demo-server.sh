@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Set up and start the test-httpserver demo: the configuration file, the demo PKI, and then
-# the HTTPS server.
+# Set up and start the test-httpserver demo: the configuration file, a certificate from the
+# demo CA, and then the HTTPS server.
 set -eu
 
 unset CDPATH
@@ -13,11 +13,13 @@ usage: ./demo-server.sh [hostname]
 Sets up and starts the test-httpserver demo HTTPS server:
   - when test-httpserver/server.conf does not exist, copies it from
     test-httpserver/server.conf.example, sets its hostname line to the given host
-    name, if any, and issues a new demo PKI;
+    name, if any, and issues a new certificate;
   - when a host name is given that differs from the one in server.conf, changes the
-    hostname line and issues a new demo PKI;
-  - issues a demo PKI when test-httpserver/demo-pki.bin does not exist;
+    hostname line and issues a new certificate;
+  - issues a new certificate when test-httpserver/demo-pki.bin does not exist;
   - starts the server.
+Every certificate is issued by the same demo CA, kept in test-httpserver/ca/; the
+first issue creates the CA. The script never deletes the CA.
 If issuing fails or is interrupted, server.conf is put back as it was before the run.
 
   -h, --help   print this help and exit

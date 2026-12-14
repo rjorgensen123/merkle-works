@@ -4,10 +4,22 @@
 //! relative OID's DER encoding (tag and length omitted), at most 32 bytes; the ASCII form is
 //! the dotted decimal, e.g. `32473.1`.
 
+use crate::der;
 use crate::error::MtcError;
 
 /// The maximum length of a trust anchor ID's binary form.
 pub const MAX_TRUST_ANCHOR_ID_BYTES: usize = 32;
+
+/// The content octets of `id-rdna-trustAnchorID`, `1.3.6.1.5.5.7.25.3`
+/// (draft-ietf-tls-trust-anchor-ids §4.1).
+const ID_RDNA_TRUST_ANCHOR_ID: [u8; 8] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x19, 0x03];
+
+/// The DER tag of an OBJECT IDENTIFIER.
+const TAG_OID: u8 = 0x06;
+/// The DER tag of a RELATIVE-OID.
+const TAG_RELATIVE_OID: u8 = 0x0d;
+/// The DER tag of a SET OF.
+const TAG_SET: u8 = 0x31;
 
 /// A trust anchor ID in binary form (the contents octets of the relative OID's DER encoding).
 ///
@@ -64,6 +76,21 @@ impl TrustAnchorId {
     /// given at its exact value, whatever its width.
     pub fn to_oid_dotted(&self) -> String {
         decode_base128(&self.bytes).join(".")
+    }
+
+    /// The trust anchor ID as a PKIX distinguished name: the DER of a `Name` with one
+    /// relative distinguished name holding one attribute of type `id-rdna-trustAnchorID`
+    /// (`1.3.6.1.5.5.7.25.3`), whose value is a RELATIVE-OID holding the ID
+    /// (draft-ietf-tls-trust-anchor-ids §4.1). An MTC's issuer is its log's CA ID in this
+    /// form (draft-ietf-plants-merkle-tree-certs §5.2.1, §6.2).
+    pub fn to_name_der(&self) -> Vec<u8> {
+        let attribute_type = der::tlv(TAG_OID, &ID_RDNA_TRUST_ANCHOR_ID);
+        let attribute_value = der::tlv(TAG_RELATIVE_OID, &self.bytes);
+        let attribute = der::tlv(
+            der::TAG_SEQUENCE,
+            &[attribute_type, attribute_value].concat(),
+        );
+        der::tlv(der::TAG_SEQUENCE, &der::tlv(TAG_SET, &attribute))
     }
 }
 
@@ -168,6 +195,25 @@ mod tests {
         assert_eq!(
             TrustAnchorId::from_binary(&[0x81, 0xfd, 0x59, 0x01]).unwrap(),
             id
+        );
+    }
+
+    #[test]
+    fn name_der_is_the_draft_example() {
+        // draft-ietf-tls-trust-anchor-ids §4.1: the name for 32473.1 is
+        // 1.3.6.1.5.5.7.25.3=#0d0481fd5901.
+        let id = TrustAnchorId::from_oid_dotted("32473.1").unwrap();
+        assert_eq!(
+            id.to_name_der(),
+            [
+                0x30, 0x14, // Name
+                0x31, 0x12, // RelativeDistinguishedName
+                0x30, 0x10, // AttributeTypeAndValue
+                // id-rdna-trustAnchorID
+                0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x19, 0x03,
+                // RELATIVE-OID 32473.1
+                0x0d, 0x04, 0x81, 0xfd, 0x59, 0x01,
+            ]
         );
     }
 

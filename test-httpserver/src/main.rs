@@ -2,32 +2,54 @@
 //!
 //! `server` runs a HTTPS server on the configured address and port presenting a standalone
 //! Merkle Tree Certificate; `client` connects with a minimal TLS client that verifies that MTC
-//! via merkle-works and fetches one page; `issue` issues a new demo PKI. All three read their
-//! settings from the configuration file [`mtc::CONFIG_FILE`] in this crate's directory: the
-//! host name the demo certificate is issued for, the address and port the server listens on,
-//! and how many hours a newly issued certificate is valid. `demo-server.sh` in the repository
-//! root makes that file from [`mtc::CONFIG_EXAMPLE_FILE`], issues the PKI and starts the
-//! server.
+//! via merkle-works and fetches one page; `issue` issues a new certificate from the demo CA,
+//! and creates the CA on its first run. All three read their settings from the configuration
+//! file [`mtc::CONFIG_FILE`] in this crate's directory: the host name the demo certificate is
+//! issued for, the address and port the server listens on, and how many hours a newly issued
+//! certificate is valid. `demo-server.sh` in the repository root makes that file from
+//! [`mtc::CONFIG_EXAMPLE_FILE`], issues a certificate when needed and starts the server.
 
 mod client;
 mod derx;
 mod mtc;
 mod server;
 
-/// Re-issue the demo PKI for the configured host name and validity hours: full (incl. private
-/// keys) into demo-pki.bin, public half into the repository's test-pki/.
+/// Issue a certificate for the configured host name and validity hours from the demo CA in
+/// [`mtc::CA_DIR`], creating the CA when that directory does not exist: append its entry to
+/// the CA's log and flush it to disk, then write the certificate, the leaf key and the public
+/// trust anchors into demo-pki.bin, and the public half into the repository's test-pki/. The
+/// log file stays locked from before it is read until those files are written, so one issue
+/// runs at a time.
 fn issue_cmd() -> Result<(), Box<dyn std::error::Error>> {
     let config = mtc::load_config(&mtc::config_file())?;
-    let pki = mtc::issue(&config.hostname, config.validity_hours).map_err(|e| {
-        format!(
-            "cannot issue a demo PKI with the settings in {}: {e}",
-            mtc::config_file()
-        )
-    })?;
-    mtc::save(&pki, &mtc::pki_file())?;
-    mtc::write_public(&pki, &mtc::test_pki_dir())?;
+    let ca_dir = mtc::ca_dir();
+    let mut opened = mtc::open_or_create_ca(&ca_dir)?;
+    if opened.created {
+        println!(
+            "created the demo CA in {ca_dir}: CA ID {}, log ID {}",
+            mtc::CA_ID,
+            mtc::log_id().to_oid_dotted()
+        );
+    }
+    let issued = opened
+        .ca
+        .issue(&config.hostname, config.validity_hours)
+        .map_err(|e| {
+            format!(
+                "cannot issue a demo PKI with the settings in {}: {e}",
+                mtc::config_file()
+            )
+        })?;
+    // The entry is in the log, on disk, before the certificate is written anywhere.
+    opened.append_log_entry(&issued.log_entry)?;
+    mtc::save(&issued.pki, &mtc::pki_file())?;
+    mtc::write_public(&issued.pki, &mtc::test_pki_dir())?;
+    // Closing the log file releases its lock, now that the files are written.
+    drop(opened);
     println!(
-        "issued demo PKI: {} (full) + {}/ (public)",
+        "issued entry {} of log {} of the demo CA: {} (certificate and leaf key) + {}/ (public)",
+        issued.index,
+        mtc::LOG_NUMBER,
         mtc::pki_file(),
         mtc::test_pki_dir()
     );

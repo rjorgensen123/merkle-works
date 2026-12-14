@@ -7,6 +7,14 @@ semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- `TrustAnchorId::to_name_der` returns the trust anchor ID as a PKIX distinguished name: the
+  DER of a `Name` with one attribute of type `id-rdna-trustAnchorID` (`1.3.6.1.5.5.7.25.3`)
+  whose value is the ID as a RELATIVE-OID (draft-ietf-tls-trust-anchor-ids §4.1). The
+  issuer of an MTC, in its log entry and in the certificate, is its log's CA ID in this form
+  (draft-ietf-plants-merkle-tree-certs-09 §5.2.1, §6.2).
+
 ### Changed
 
 - `test-httpserver`: the demo server's settings are read from `test-httpserver/server.conf`
@@ -28,18 +36,57 @@ semantic versioning.
   got its own task without limit and could stay open without end, so peers could hold
   server resources without bound.
 - `test-httpserver`: `demo-pki.bin` is written with mode 0600 on unix, because it holds the
-  leaf and cosigner private keys. An existing file is replaced by a new file created with
+  leaf's private key. An existing file is replaced by a new file created with
   that mode and renamed over it, not rewritten in place, so a handle opened on the old file
   while it had a wider mode does not read the new keys.
-- `test-httpserver`: the server issues a new demo PKI only when `demo-pki.bin` does not
-  exist. Any other load failure ends the server with an error that names the file, and the
-  file is left untouched. Before, any failure (for example a damaged or unreadable file)
-  replaced the file with a new PKI.
+- `test-httpserver`: the server never replaces `demo-pki.bin`. A load failure ends the
+  server with an error that names the file, and the file is left untouched. Before, any
+  failure (for example a damaged or unreadable file) replaced the file with a new PKI.
 - `test-httpserver`: peer-supplied text in the server's log lines (request path, user
   agent, handshake error) is escaped and cut: every character outside printable ASCII
   becomes `\u{<hex>}`, a backslash becomes `\\`, and the escaped text is cut at 200
   characters with `...[cut]`. A peer can no longer put line breaks or terminal escape
   sequences into the log, or more than 200 escaped characters per field.
+- `test-httpserver`: the demo CA follows draft-ietf-plants-merkle-tree-certs-09, and the
+  server no longer holds the CA's key. The CA has the CA ID `32473.100` and issues into
+  log 1 (`32473.100.0.1`); its CA cosigner has the CA ID as its cosigner ID (§5.4), where it
+  was `32473.1`. The CA's key and log are kept in `test-httpserver/ca/`, ignored by git:
+  `issue` creates the CA on its first run, and from then on appends one entry per
+  certificate to the same log and signs with the same key, so the trust anchors stay the
+  same across certificates (§5.2, §5.3.3). Before, each issue made a new cosigner key and a
+  log of one entry. A certificate's serial is `(1 << 48) | index` of its entry, its
+  cosignature covers the subtree `[index, index + 1)` (§6.2, §6.3), and its issuer, in the
+  log entry and in the certificate, is the CA ID as a distinguished name (§5.2.1, §6.2),
+  where it was the common name `Test MTC CA`. `demo-pki.bin` no longer holds the CA
+  cosigner's private key; a file in the earlier format is refused with an error that says
+  how to issue a new one. The server no longer issues: when `demo-pki.bin` does not exist,
+  it stops with an error that says to run `./demo-server.sh` or the `issue` command. The
+  demo client takes its trust anchors from the public files in `test-pki/` instead of
+  `demo-pki.bin`, as a relying party is configured with the CA's ID and its CA cosigner
+  (§7.1). `issue` holds an exclusive lock on the log file from before it reads the log until
+  the certificate and the public files are written, so two runs cannot append the same
+  index, and it flushes the new entry to disk before it writes the certificate. A new CA is
+  built complete in `test-httpserver/.ca.tmp` and renamed to `ca/`, so a creation that stops
+  halfway leaves no `ca/`; a `.ca.tmp` that exists already is an error that names it.
+  Before it listens, the server verifies its certificate against the trust anchors in
+  `test-pki/`, and stops with an error that names `demo-pki.bin` when the certificate is not
+  issued by that CA.
+- `test-pki/`: the public files are re-issued by the new demo CA: the cosigner ID in
+  `anchors.txt` is the CA ID `32473.100`, `cosigner-pub.der` is the new CA cosigner's key,
+  and `mtc.der` is the certificate that CA issued last. `tests/testpki.rs` no longer expects
+  the sample to be entry 0 of the log: it expects log 1 and the serial `(1 << 48) | index`.
+- CI: `cargo deny check` also runs for `test-httpserver`, `linux-client`, `windows-client`
+  and `android-test/rust-core`, on changes to their `Cargo.toml`, `Cargo.lock` or
+  `deny.toml` and in the weekly run. The root `deny.toml` lets a path dependency without a
+  version requirement pass in a crate that is not published, which `test-httpserver` and
+  `linux-client` need. `windows-client` and `android-test/rust-core` get their own
+  `deny.toml` with the root's rules, except that `rsa` is allowed and RUSTSEC-2024-0436
+  (`paste`, unmaintained) is ignored, both because they arrive through the
+  `rustls-rustcrypto` provider. `windows-client` also allows CDLA-Permissive-2.0 for
+  `webpki-roots` only.
+- `docs/Reviews.md` is a list of who reviewed the repository, on which date and at which
+  version: the program, the model and the version reviewed. The findings and fixes of the
+  0.1.3-rc1 review round, which the page also listed, are in this changelog under 0.1.4-rc1.
 
 ### Fixed
 

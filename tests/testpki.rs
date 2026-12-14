@@ -47,7 +47,8 @@ fn raw_key_from_spki(spki: &[u8]) -> Vec<u8> {
 #[test]
 fn shipped_sample_mtc_verifies_against_shipped_anchors() {
     let log_id = TrustAnchorId::from_oid_dotted("32473.100.0.1").unwrap();
-    let cosigner_id = TrustAnchorId::from_oid_dotted("32473.1").unwrap();
+    // The CA cosigner's ID is the CA ID, the log ID without its last two arcs (draft §5.4).
+    let cosigner_id = TrustAnchorId::from_oid_dotted("32473.100").unwrap();
     let public_key = raw_key_from_spki(&read("test-pki/cosigner-pub.der"));
     assert_eq!(public_key.len(), 1952, "ML-DSA-65 public key length");
     let anchors = TrustAnchors::new(
@@ -62,8 +63,9 @@ fn shipped_sample_mtc_verifies_against_shipped_anchors() {
 
     let cert = read("test-pki/mtc.der");
     let v = verify_standalone_mtc(&cert, &anchors).expect("shipped sample MTC must verify");
-    assert_eq!((v.log_number, v.index), (1, 0));
-    assert_eq!(v.serial, 1u64 << 48);
+    // The sample is whichever entry of log 1 was issued last, so its index is not fixed.
+    assert_eq!(v.log_number, 1);
+    assert_eq!(v.serial, (1u64 << 48) | v.index);
 
     // The anchors file must agree with what the test just used.
     let txt = String::from_utf8(read("test-pki/anchors.txt")).unwrap();

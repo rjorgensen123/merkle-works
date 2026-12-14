@@ -1,7 +1,8 @@
 #![allow(deprecated)] // krypto's P-256 helpers are deprecated in 0.10 but fine for a test leaf key
 
-//! The demo PKI: a tiny in-memory issuance log, one cosigner (ML-DSA-65 via krypto), and a
-//! standalone MTC for the server's P-256 leaf key — built entirely with merkle-works. Also the
+//! The demo CA and the demo PKI, built entirely with merkle-works. The CA has one CA cosigner
+//! (ML-DSA-65 via krypto) and one issuance log, kept in [`CA_DIR`]; each certificate it issues
+//! is a new entry in that log and a standalone MTC for a new P-256 leaf key. Also the
 //! configuration file that holds the host name the demo certificate is issued for.
 
 use merkle_works::{
@@ -13,18 +14,48 @@ use rustls_pki_types::CertificateDer;
 
 use crate::derx;
 
-/// Everything the demo needs: the MTC certificate, the leaf private key, and the trust
-/// anchors a client verifies against.
+/// What the server and the demo client need: the MTC certificate, the leaf private key, and
+/// the trust anchors a client verifies against. The CA's private key is not part of it.
 pub struct DemoPki {
     pub mtc_cert: CertificateDer<'static>,
     pub leaf_key_pkcs8: Vec<u8>,
-    pub cosigner_key_pkcs8: Vec<u8>,
     pub anchors: TrustAnchors,
 }
 
-/// The file the server writes and the client reads, so both sides share one PKI.
+/// The file the `issue` command writes and the server reads.
 /// Binary: u32-LE lengths + bytes for cert, leaf key, cosigner pub key, log ID, cosigner ID.
 pub const PKI_FILE: &str = "demo-pki.bin";
+
+/// The demo CA's ID (draft §5.1). Its CA cosigner has the same ID (draft §5.4).
+pub const CA_ID: &str = "32473.100";
+
+/// The number of the CA's current issuance log. Its log ID is the CA ID, then `0`, then this
+/// number (draft §5.2).
+pub const LOG_NUMBER: u16 = 1;
+
+/// The most entries an issuance log holds, 2^48-1, as the draft gives it; with indices
+/// counted from 0, the largest index is 2^48-2.
+const MAX_LOG_ENTRIES: u64 = (1 << 48) - 1;
+
+/// The directory of the CA's state, in this crate's directory: [`CA_KEY_FILE`] and
+/// [`CA_LOG_FILE`]. A new CA is built in `.ca.tmp` beside it and renamed to it when complete.
+pub const CA_DIR: &str = "ca";
+
+/// The CA cosigner's ML-DSA-65 private key, PKCS#8 DER in the seed form of RFC 9881; on unix
+/// with mode 0600.
+pub const CA_KEY_FILE: &str = "cosigner-key.der";
+
+/// The entries of log [`LOG_NUMBER`] in index order, each an encoded `MTCLogEntry` after its
+/// length as u32 little-endian. Entries are only ever appended to this file.
+pub const CA_LOG_FILE: &str = "log-1.bin";
+
+/// The public file with the log ID, the cosigner ID and the quorum, written by
+/// [`write_public`] and read by [`load_public_anchors`].
+const ANCHORS_FILE: &str = "anchors.txt";
+
+/// The public file with the CA cosigner's public key as a SubjectPublicKeyInfo, written by
+/// [`write_public`] and read by [`load_public_anchors`].
+const COSIGNER_PUBLIC_KEY_FILE: &str = "cosigner-pub.der";
 
 /// Absolute path of the demo PKI file, anchored to this crate's directory (not the CWD),
 /// so `cargo run --manifest-path test-httpserver/Cargo.toml -- server` works from anywhere.
@@ -35,6 +66,12 @@ pub fn pki_file() -> String {
 /// Absolute path of the repository's public `test-pki/` directory.
 pub fn test_pki_dir() -> String {
     format!("{}/../test-pki", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Absolute path of the CA directory [`CA_DIR`], anchored to this crate's directory like
+/// [`pki_file`].
+pub fn ca_dir() -> String {
+    format!("{}/{CA_DIR}", env!("CARGO_MANIFEST_DIR"))
 }
 
 /// The configuration file of the demo server: the host name the demo certificate is issued
@@ -265,9 +302,15 @@ fn check_dns_hostname(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Write the full demo PKI, private keys included, to `path`. On unix the file gets mode
+/// Write the demo PKI, the leaf private key included, to `path`. On unix the file gets mode
 /// 0600, also when it existed before.
 pub fn save(pki: &DemoPki, path: &str) -> std::io::Result<()> {
+    write_private_file(path, &encode_pki(pki))
+}
+
+/// The content of [`PKI_FILE`] for `pki`: its five fields, each after its length as u32
+/// little-endian.
+fn encode_pki(pki: &DemoPki) -> Vec<u8> {
     let mut out = Vec::new();
     let put = |out: &mut Vec<u8>, b: &[u8]| {
         out.extend_from_slice(&(b.len() as u32).to_le_bytes());
@@ -278,8 +321,7 @@ pub fn save(pki: &DemoPki, path: &str) -> std::io::Result<()> {
     put(&mut out, &pki.anchors.cosigners[0].public_key);
     put(&mut out, pki.anchors.log_id.as_bytes());
     put(&mut out, pki.anchors.cosigners[0].id.as_bytes());
-    put(&mut out, &pki.cosigner_key_pkcs8);
-    write_private_file(path, &out)
+    out
 }
 
 /// Write `bytes` to a new file with mode 0600 in the directory of `path`, created exclusively,
@@ -323,9 +365,17 @@ fn write_private_file(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, bytes)
 }
 
+/// Read the demo PKI from `path`, a file [`save`] wrote. A file that does not exist is an
+/// error of kind `NotFound`; see [`parse_pki`] for the content.
 pub fn load(path: &str) -> std::io::Result<DemoPki> {
-    let data = std::fs::read(path)?;
-    let mut rest = data.as_slice();
+    parse_pki(&std::fs::read(path)?)
+}
+
+/// The demo PKI in `data`, the content of [`PKI_FILE`]: exactly the five fields of
+/// [`encode_pki`]. Content after them is an error that says the file is in an earlier
+/// format, which also held the CA cosigner's private key.
+fn parse_pki(data: &[u8]) -> std::io::Result<DemoPki> {
+    let mut rest = data;
     let get = |rest: &mut &[u8]| -> std::io::Result<Vec<u8>> {
         if rest.len() < 4 {
             return Err(std::io::Error::new(
@@ -351,12 +401,14 @@ pub fn load(path: &str) -> std::io::Result<DemoPki> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     let cosigner_id = TrustAnchorId::from_binary(&get(&mut rest)?)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-    // Absent in older files; present-but-truncated is an error, not an empty key.
-    let cosigner_key_pkcs8 = if rest.is_empty() {
-        Vec::new()
-    } else {
-        get(&mut rest)?
-    };
+    if !rest.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the file is in an earlier format, with content after the five fields of this \
+             format; delete it and run ./demo-server.sh from the repository root, which \
+             issues a new one",
+        ));
+    }
     let anchors = TrustAnchors::new(
         log_id,
         vec![TrustedCosigner {
@@ -369,102 +421,419 @@ pub fn load(path: &str) -> std::io::Result<DemoPki> {
     Ok(DemoPki {
         mtc_cert: CertificateDer::from(mtc_cert),
         leaf_key_pkcs8,
-        cosigner_key_pkcs8,
         anchors,
     })
 }
 
-/// Issue the demo certificate for `server_name` (its subject CN), valid from 60 seconds ago
-/// until `validity_hours` from now: one log entry, one cosignature (quorum 1 of 1). An error
-/// when [`validity_end`] refuses the hours.
-pub fn issue(server_name: &str, validity_hours: u64) -> Result<DemoPki, String> {
-    let ca_id = TrustAnchorId::from_oid_dotted("32473.100").unwrap();
-    let log_id = TrustAnchorId::from_oid_dotted(&format!("{}.0.1", ca_id.to_oid_dotted())).unwrap();
-    let cosigner_id = TrustAnchorId::from_oid_dotted("32473.1").unwrap();
+/// The CA ID, [`CA_ID`].
+pub fn ca_id() -> TrustAnchorId {
+    TrustAnchorId::from_oid_dotted(CA_ID).expect("CA_ID is a trust anchor ID")
+}
 
-    // The leaf TLS key (P-256) and the cosigner key (ML-DSA-65).
-    let (leaf_key, leaf_pub) = krypto::sign::ecdsa_p256_keypair().unwrap();
-    let (cosigner_key, cosigner_pub) = krypto::sign::mldsa65_keypair().unwrap();
-    let leaf_key_pkcs8 = leaf_key.expose(|b| b.to_vec());
-    let cosigner_key_pkcs8 = cosigner_key.expose(|b| b.to_vec());
-    let spki = derx::spki_p256(&leaf_pub);
+/// The log ID of the CA's current log: the CA ID, then `0`, then [`LOG_NUMBER`] (draft §5.2).
+pub fn log_id() -> TrustAnchorId {
+    TrustAnchorId::from_oid_dotted(&format!("{CA_ID}.0.{LOG_NUMBER}"))
+        .expect("the log ID is a trust anchor ID")
+}
 
-    let now = unix_now()?;
-    let not_after = validity_end(now, validity_hours)?;
-
-    // The log entry for the certificate being issued.
-    let entry_tbs = TbsCertificateLogEntry {
-        version: Some(vec![0xa0, 0x03, 0x02, 0x01, 0x02]), // v3, same as the certificate
-        issuer: derx::dn("Test MTC CA"),
-        validity: derx::validity(now - 60, not_after),
-        subject: derx::dn(server_name),
-        subject_public_key_algorithm: derx::alg_p256(),
-        subject_public_key_info_hash: krypto::sha256(&spki).to_vec(),
-        issuer_unique_id: None,
-        subject_unique_id: None,
-        extensions: None,
-    };
-    let log_entry = MtcLogEntry {
-        extensions: vec![],
-        entry_type: MtcLogEntryType::TbsCert,
-        tbs_cert_entry_data: entry_tbs.encode(),
-    };
-
-    let mut tree = MerkleTree::new();
-    tree.append(&log_entry.encode().unwrap());
-    let n = tree.tree_size();
-    let index = 0u64;
-    let mut inclusion_proof = Vec::new();
-    for h in &tree.inclusion_proof(index, 0, n).unwrap() {
-        inclusion_proof.extend_from_slice(h);
+/// The CA ID within `log_id`: the arcs before the last two, which must be `0` and a log number
+/// from 1 to 65535 (draft §5.2).
+fn ca_id_of_log_id(log_id: &TrustAnchorId) -> Result<TrustAnchorId, String> {
+    let dotted = log_id.to_oid_dotted();
+    let mut arcs = dotted.rsplitn(3, '.');
+    match (arcs.next(), arcs.next(), arcs.next()) {
+        (Some(number), Some("0"), Some(ca)) if number.parse::<u16>().is_ok_and(|n| n >= 1) => {
+            TrustAnchorId::from_oid_dotted(ca)
+                .map_err(|e| format!("the CA ID {ca} of the log ID {dotted} is not valid: {e}"))
+        }
+        _ => Err(format!(
+            "the log ID {dotted} is not a CA ID followed by 0 and a log number from 1 to 65535"
+        )),
     }
-    let subtree_hash = tree.mth(0, n).unwrap();
+}
 
-    let subtree = CosignedSubtree {
-        cosigner_name: merkle_works::cosign::oid_name(&cosigner_id),
-        timestamp: 0, // embedded in an MTCProof the timestamp is zero (draft §6.2)
-        log_origin: merkle_works::cosign::oid_name(&log_id),
-        start: 0,
-        end: n,
-        subtree_hash,
+/// The demo CA in memory: its CA cosigner key, whose cosigner ID is the CA ID (draft §5.4),
+/// and its current log, log [`LOG_NUMBER`]. [`open_or_create_ca`] keeps it in [`CA_DIR`].
+pub struct DemoCa {
+    cosigner_key: krypto::SecretBuf,
+    cosigner_public_key: Vec<u8>,
+    log: MerkleTree,
+}
+
+/// A certificate issued by [`DemoCa::issue`]: the demo PKI that holds it, its index in the
+/// log, and its log entry as [`OpenCa::append_log_entry`] writes it to [`CA_LOG_FILE`].
+pub struct Issued {
+    pub pki: DemoPki,
+    pub index: u64,
+    pub log_entry: Vec<u8>,
+}
+
+impl DemoCa {
+    /// A new CA: a new ML-DSA-65 CA cosigner key and an empty log.
+    pub fn create() -> Result<Self, String> {
+        let (cosigner_key, cosigner_public_key) = krypto::sign::mldsa65_keypair()
+            .map_err(|e| format!("cannot make the CA cosigner key: {e}"))?;
+        Ok(Self {
+            cosigner_key,
+            cosigner_public_key,
+            log: MerkleTree::new(),
+        })
+    }
+
+    /// The CA with the CA cosigner key `cosigner_key` and the log entries `entries`, in index
+    /// order. An error when the key is not an ML-DSA-65 private key in the PKCS#8 seed form.
+    fn from_state(cosigner_key: krypto::SecretBuf, entries: &[&[u8]]) -> Result<Self, String> {
+        let cosigner_public_key = krypto::sign::mldsa65_public(&cosigner_key).map_err(|e| {
+            format!("not an ML-DSA-65 private key in the PKCS#8 seed form of RFC 9881: {e}")
+        })?;
+        let mut log = MerkleTree::new();
+        for entry in entries {
+            log.append(entry);
+        }
+        Ok(Self {
+            cosigner_key,
+            cosigner_public_key,
+            log,
+        })
+    }
+
+    /// The trust anchors of this CA: its log ID, and its CA cosigner with quorum 1.
+    pub fn anchors(&self) -> Result<TrustAnchors, String> {
+        TrustAnchors::new(
+            log_id(),
+            vec![TrustedCosigner {
+                id: ca_id(),
+                public_key: self.cosigner_public_key.clone(),
+            }],
+            1,
+        )
+        .map_err(|e| format!("cannot build the CA's trust anchors: {e}"))
+    }
+
+    /// Issue a certificate for `server_name` (its subject CN) and a new P-256 leaf key, valid
+    /// from 60 seconds ago until `validity_hours` from now (draft §6.3): append its entry to
+    /// the log at the next index, have the CA cosigner sign the subtree `[index, index + 1)`
+    /// with timestamp zero, and build the standalone certificate, serial
+    /// `(LOG_NUMBER << 48) | index`. An error when [`validity_end`] refuses the hours, or when
+    /// the log is full: it already holds [`MAX_LOG_ENTRIES`] entries, 2^48-1, so its largest
+    /// index is 2^48-2. The entry is in the log in memory from the moment it is appended, also
+    /// when a later step fails; the callers stop on an error, so such an entry is not written
+    /// to [`CA_LOG_FILE`].
+    pub fn issue(&mut self, server_name: &str, validity_hours: u64) -> Result<Issued, String> {
+        let index = next_index(self.log.tree_size())?;
+        let issuer = ca_id().to_name_der();
+        let log_id = log_id();
+        let cosigner_id = ca_id();
+
+        let (leaf_key, leaf_pub) = krypto::sign::ecdsa_p256_keypair()
+            .map_err(|e| format!("cannot make the leaf key: {e}"))?;
+        let leaf_key_pkcs8 = leaf_key.expose(|b| b.to_vec());
+        let spki = derx::spki_p256(&leaf_pub);
+
+        let now = unix_now()?;
+        let not_after = validity_end(now, validity_hours)?;
+
+        // The log entry for the certificate being issued.
+        let entry_tbs = TbsCertificateLogEntry {
+            version: Some(vec![0xa0, 0x03, 0x02, 0x01, 0x02]), // v3, same as the certificate
+            issuer: issuer.clone(),
+            validity: derx::validity(now - 60, not_after),
+            subject: derx::dn(server_name),
+            subject_public_key_algorithm: derx::alg_p256(),
+            subject_public_key_info_hash: krypto::sha256(&spki).to_vec(),
+            issuer_unique_id: None,
+            subject_unique_id: None,
+            extensions: None,
+        };
+        let log_entry = MtcLogEntry {
+            extensions: vec![],
+            entry_type: MtcLogEntryType::TbsCert,
+            tbs_cert_entry_data: entry_tbs.encode(),
+        }
+        .encode()
+        .map_err(|e| format!("cannot encode the log entry: {e}"))?;
+
+        // The subtree that covers the one new entry is [index, index + 1) (draft §4.5).
+        self.log.append(&log_entry);
+        let (start, end) = (index, index + 1);
+        let mut inclusion_proof = Vec::new();
+        for h in &self
+            .log
+            .inclusion_proof(index, start, end)
+            .map_err(|e| format!("cannot make the inclusion proof: {e}"))?
+        {
+            inclusion_proof.extend_from_slice(h);
+        }
+        let subtree_hash = self
+            .log
+            .mth(start, end)
+            .map_err(|e| format!("cannot hash the subtree [{start}, {end}): {e}"))?;
+
+        let subtree = CosignedSubtree {
+            cosigner_name: merkle_works::cosign::oid_name(&cosigner_id),
+            timestamp: 0, // embedded in an MTCProof the timestamp is zero (draft §6.2)
+            log_origin: merkle_works::cosign::oid_name(&log_id),
+            start,
+            end,
+            subtree_hash,
+        };
+        let signature = sign_mldsa65(&self.cosigner_key, &subtree)
+            .map_err(|e| format!("the CA cosigner cannot sign the subtree: {e}"))?;
+
+        let params = MtcCertParams {
+            log_number: LOG_NUMBER,
+            index,
+            issuer_der: issuer,
+            validity_der: derx::validity(now - 60, not_after),
+            subject_der: derx::dn(server_name),
+            spki_der: spki,
+            extensions_der: None,
+            log_entry_extensions: vec![],
+            subtree_start: start,
+            subtree_end: end,
+            inclusion_proof,
+            cosignatures: vec![Cosignature {
+                cosigner_id,
+                signature,
+            }],
+        };
+        let mtc_cert = build_standalone_cert(&params)
+            .map_err(|e| format!("cannot build the certificate: {e}"))?;
+
+        Ok(Issued {
+            pki: DemoPki {
+                mtc_cert,
+                leaf_key_pkcs8,
+                anchors: self.anchors()?,
+            },
+            index,
+            log_entry,
+        })
+    }
+}
+
+/// The index of the next entry of a log that holds `entries` entries, which is `entries`. An
+/// error when the log is full: it holds at most [`MAX_LOG_ENTRIES`] entries, so its largest
+/// index is 2^48-2.
+fn next_index(entries: u64) -> Result<u64, String> {
+    if entries >= MAX_LOG_ENTRIES {
+        return Err(format!(
+            "log {LOG_NUMBER} is full: it holds {entries} entries, and a log holds at most \
+             2^48-1 ({MAX_LOG_ENTRIES}), so its largest index is 2^48-2"
+        ));
+    }
+    Ok(entries)
+}
+
+/// The demo CA opened from its directory by [`open_or_create_ca`], with an exclusive lock on
+/// its log file for as long as this value lives, so that one `issue` at a time reads and
+/// appends to the log.
+pub struct OpenCa {
+    /// The CA, with the entries its log file held when the lock was taken.
+    pub ca: DemoCa,
+    /// Whether this run created the CA directory.
+    pub created: bool,
+    log_file: std::fs::File,
+    log_path: String,
+}
+
+impl OpenCa {
+    /// Append `log_entry`, made by [`DemoCa::issue`], to the log file after the entries in it,
+    /// and flush the file to disk. The file is open in append mode, so every write goes to its
+    /// end and the entries before it stay as they are.
+    pub fn append_log_entry(&mut self, log_entry: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        let path = &self.log_path;
+        let record = log_record(log_entry)?;
+        self.log_file
+            .write_all(&record)
+            .map_err(|e| format!("cannot append to {path}: {e}"))?;
+        self.log_file
+            .sync_all()
+            .map_err(|e| format!("cannot flush {path} to disk: {e}"))
+    }
+}
+
+/// Open the demo CA in `dir`, after creating it with [`create_ca`] when `dir` does not exist,
+/// and lock its log file. A directory that exists is never replaced: a file in it that cannot
+/// be opened, locked, read or parsed is an error that names the file.
+pub fn open_or_create_ca(dir: &str) -> Result<OpenCa, String> {
+    let created = match std::path::Path::new(dir).try_exists() {
+        Ok(true) => false,
+        Ok(false) => {
+            create_ca(dir)?;
+            true
+        }
+        Err(e) => return Err(format!("cannot tell whether {dir} exists: {e}")),
     };
-    let signature = sign_mldsa65(&cosigner_key, &subtree).unwrap();
+    open_ca(dir, created)
+}
 
-    let params = MtcCertParams {
-        log_number: 1,
-        index,
-        issuer_der: derx::dn("Test MTC CA"),
-        validity_der: derx::validity(now - 60, not_after),
-        subject_der: derx::dn(server_name),
-        spki_der: spki,
-        extensions_der: None,
-        log_entry_extensions: vec![],
-        subtree_start: 0,
-        subtree_end: n,
-        inclusion_proof,
-        cosignatures: vec![Cosignature {
-            cosigner_id: cosigner_id.clone(),
-            signature,
-        }],
-    };
-    let mtc_cert = build_standalone_cert(&params).unwrap();
+/// The directory a new CA for `dir` is built in: `.<name>.tmp` beside `dir`, so `.ca.tmp`
+/// for [`CA_DIR`].
+fn ca_creation_dir(dir: &str) -> Result<String, String> {
+    let path = std::path::Path::new(dir);
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| {
+            path.with_file_name(format!(".{name}.tmp"))
+                .to_str()
+                .map(String::from)
+        })
+        .ok_or_else(|| format!("{dir} does not name a directory"))
+}
 
-    let anchors = TrustAnchors::new(
-        log_id,
-        vec![TrustedCosigner {
-            id: cosigner_id,
-            public_key: cosigner_pub,
-        }],
-        1,
-    )
-    .unwrap();
+/// Create a new CA for `dir`, which does not exist, all at once: build it complete, its key in
+/// [`CA_KEY_FILE`] with mode 0600 on unix and an empty [`CA_LOG_FILE`], in
+/// [`ca_creation_dir`], then rename that directory to `dir`. A creation that stops halfway
+/// leaves no `dir`. A creation directory that exists already, left by a run that stopped or in
+/// use by one that runs, is an error that names it; a `dir` that another run created
+/// meanwhile is an error that says to run again. On an error the files this run wrote are
+/// removed.
+fn create_ca(dir: &str) -> Result<(), String> {
+    let new_dir = ca_creation_dir(dir)?;
+    std::fs::create_dir(&new_dir).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "{new_dir} exists: another issue is creating the CA, or one stopped while \
+                 creating it; when no issue is running, delete {new_dir} and run again"
+            )
+        } else {
+            format!("cannot create {new_dir}: {e}")
+        }
+    })?;
+    let key_path = format!("{new_dir}/{CA_KEY_FILE}");
+    let log_path = format!("{new_dir}/{CA_LOG_FILE}");
+    let result = DemoCa::create()
+        .and_then(|ca| {
+            ca.cosigner_key
+                .expose(|key| write_private_file(&key_path, key))
+                .map_err(|e| format!("cannot write {key_path}: {e}"))
+        })
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&log_path)
+                .map(drop)
+                .map_err(|e| format!("cannot create {log_path}: {e}"))
+        })
+        .and_then(|()| {
+            std::fs::rename(&new_dir, dir).map_err(|e| {
+                if std::path::Path::new(dir).exists() {
+                    format!("{dir} was created by another run meanwhile; run again")
+                } else {
+                    format!("cannot rename {new_dir} to {dir}: {e}")
+                }
+            })
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&key_path);
+        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_dir(&new_dir);
+    }
+    result
+}
 
-    Ok(DemoPki {
-        mtc_cert,
-        leaf_key_pkcs8,
-        cosigner_key_pkcs8,
-        anchors,
+/// Open the CA in the existing directory `dir`: open its log file, lock it exclusively, and
+/// read the log and the key. `created` says whether this run created `dir`. The error names
+/// the file at fault.
+fn open_ca(dir: &str, created: bool) -> Result<OpenCa, String> {
+    use std::io::Read;
+    let key_path = format!("{dir}/{CA_KEY_FILE}");
+    let log_path = format!("{dir}/{CA_LOG_FILE}");
+    let mut log_file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("cannot open {log_path}: {e}"))?;
+    log_file
+        .lock()
+        .map_err(|e| format!("cannot lock {log_path}: {e}"))?;
+    let mut log = Vec::new();
+    log_file
+        .read_to_end(&mut log)
+        .map_err(|e| format!("cannot read {log_path}: {e}"))?;
+    let entries = parse_log(&log).map_err(|e| format!("{log_path}: {e}"))?;
+    let key = std::fs::read(&key_path).map_err(|e| format!("cannot read {key_path}: {e}"))?;
+    let key = krypto::SecretBuf::from_vec(key)
+        .map_err(|e| format!("cannot hold the key of {key_path}: {e}"))?;
+    let ca = DemoCa::from_state(key, &entries).map_err(|e| format!("{key_path}: {e}"))?;
+    Ok(OpenCa {
+        ca,
+        created,
+        log_file,
+        log_path,
     })
+}
+
+/// `log_entry` as it stands in [`CA_LOG_FILE`]: its length as u32 little-endian, then the
+/// entry.
+fn log_record(log_entry: &[u8]) -> Result<Vec<u8>, String> {
+    let len = u32::try_from(log_entry.len())
+        .map_err(|_| format!("a log entry of {} bytes is too long", log_entry.len()))?;
+    Ok([&len.to_le_bytes()[..], log_entry].concat())
+}
+
+/// The entries in `log`, the content of [`CA_LOG_FILE`], in index order. Each must be complete
+/// and decode as an `MTCLogEntry`, and the `TBSCertificateLogEntry` of a `tbs_cert_entry` must
+/// decode as well. The error names the entry by its index.
+fn parse_log(log: &[u8]) -> Result<Vec<&[u8]>, String> {
+    let mut entries = Vec::new();
+    let mut rest = log;
+    while !rest.is_empty() {
+        let index = entries.len();
+        let Some((len, after)) = rest.split_first_chunk::<4>() else {
+            return Err(format!("entry {index} is cut off in its length"));
+        };
+        let len = u32::from_le_bytes(*len) as usize;
+        if after.len() < len {
+            return Err(format!(
+                "entry {index} is cut off: its length is {len} bytes, {} are left",
+                after.len()
+            ));
+        }
+        let (entry, after) = after.split_at(len);
+        let decoded = MtcLogEntry::decode(entry)
+            .map_err(|e| format!("entry {index} is not an MTCLogEntry: {e}"))?;
+        if decoded.entry_type == MtcLogEntryType::TbsCert {
+            TbsCertificateLogEntry::decode(&decoded.tbs_cert_entry_data).map_err(|e| {
+                format!("entry {index} does not hold a TBSCertificateLogEntry: {e}")
+            })?;
+        }
+        entries.push(entry);
+        rest = after;
+    }
+    Ok(entries)
+}
+
+/// The SubjectPublicKeyInfo of the ML-DSA-65 public key `public_key`: id-ml-dsa-65
+/// (2.16.840.1.101.3.4.3.17) with parameters absent, and the key as the BIT STRING.
+fn cosigner_spki(public_key: &[u8]) -> Vec<u8> {
+    let alg = derx::tlv(
+        0x30,
+        &derx::tlv(0x06, &derx::oid_content("2.16.840.1.101.3.4.3.17")),
+    );
+    let mut bit = vec![0x00];
+    bit.extend_from_slice(public_key);
+    derx::tlv(0x30, &[&alg[..], &derx::tlv(0x03, &bit)[..]].concat())
+}
+
+/// The ML-DSA-65 public key in `spki`, which must be exactly what [`cosigner_spki`] makes for
+/// a key of `krypto::sign::MLDSA65_PUBLIC_LEN` bytes.
+fn cosigner_key_from_spki(spki: &[u8]) -> Result<Vec<u8>, String> {
+    let len = krypto::sign::MLDSA65_PUBLIC_LEN;
+    spki.len()
+        .checked_sub(len)
+        .map(|start| &spki[start..])
+        .filter(|key| cosigner_spki(key) == spki)
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| {
+            format!(
+                "not the SubjectPublicKeyInfo of an ML-DSA-65 public key (id-ml-dsa-65 with \
+                 parameters absent, a key of {len} bytes)"
+            )
+        })
 }
 
 /// Write the public half of this PKI (trust anchors + sample MTC) into a directory,
@@ -472,43 +841,117 @@ pub fn issue(server_name: &str, validity_hours: u64) -> Result<DemoPki, String> 
 pub fn write_public(pki: &DemoPki, dir: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     std::fs::write(format!("{dir}/mtc.der"), pki.mtc_cert.as_ref())?;
-    // SPKI for ML-DSA-65 (id-ml-dsa-65 = 2.16.840.1.101.3.4.3.17), parameters absent.
-    let alg = derx::tlv(
-        0x30,
-        &derx::tlv(0x06, &derx::oid_content("2.16.840.1.101.3.4.3.17")),
-    );
-    let mut bit = vec![0x00];
-    bit.extend_from_slice(&pki.anchors.cosigners[0].public_key);
-    let spki = derx::tlv(0x30, &[&alg[..], &derx::tlv(0x03, &bit)[..]].concat());
-    std::fs::write(format!("{dir}/cosigner-pub.der"), spki)?;
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     std::fs::write(
-        format!("{dir}/anchors.txt"),
-        format!(
-            "# Public trust anchors for the merkle-works demo PKI (test data only, no private keys).\n\
-             log_id = {}  # dotted: {}\n\
-             cosigner_id = {}  # dotted: {}\n\
-             quorum = 1\n\
-             cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)\n\
-             sample_certificate = mtc.der (standalone MTC, id-alg-mtcProof)\n",
-            hex(pki.anchors.log_id.as_bytes()),
-            pki.anchors.log_id.to_oid_dotted(),
-            hex(pki.anchors.cosigners[0].id.as_bytes()),
-            pki.anchors.cosigners[0].id.to_oid_dotted(),
-        ),
+        format!("{dir}/{COSIGNER_PUBLIC_KEY_FILE}"),
+        cosigner_spki(&pki.anchors.cosigners[0].public_key),
     )?;
+    std::fs::write(format!("{dir}/{ANCHORS_FILE}"), anchors_text(&pki.anchors))?;
     Ok(())
 }
 
-/// A demo PKI whose private keys and certificate are placeholder bytes, so a test that
+/// The content of `anchors.txt` for `anchors`.
+fn anchors_text(anchors: &TrustAnchors) -> String {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    format!(
+        "# Public trust anchors for the merkle-works demo PKI (test data only, no private keys).\n\
+         log_id = {}  # dotted: {}\n\
+         cosigner_id = {}  # dotted: {}\n\
+         quorum = 1\n\
+         cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)\n\
+         sample_certificate = mtc.der (standalone MTC, id-alg-mtcProof)\n",
+        hex(anchors.log_id.as_bytes()),
+        anchors.log_id.to_oid_dotted(),
+        hex(anchors.cosigners[0].id.as_bytes()),
+        anchors.cosigners[0].id.to_oid_dotted(),
+    )
+}
+
+/// The trust anchors in the public files in `dir`, as [`write_public`] writes them: the log ID
+/// and the cosigner ID from `anchors.txt`, the cosigner public key from `cosigner-pub.der`,
+/// and quorum 1, so the CA cosigner's signature is required. The error names the file at
+/// fault.
+pub fn load_public_anchors(dir: &str) -> Result<TrustAnchors, String> {
+    let anchors_path = format!("{dir}/{ANCHORS_FILE}");
+    let key_path = format!("{dir}/{COSIGNER_PUBLIC_KEY_FILE}");
+    let text = std::fs::read_to_string(&anchors_path)
+        .map_err(|e| format!("cannot read {anchors_path}: {e}"))?;
+    let (log_id, cosigner_id) =
+        parse_anchor_ids(&text).map_err(|e| format!("{anchors_path}: {e}"))?;
+    let spki = std::fs::read(&key_path).map_err(|e| format!("cannot read {key_path}: {e}"))?;
+    let public_key = cosigner_key_from_spki(&spki).map_err(|e| format!("{key_path}: {e}"))?;
+    TrustAnchors::new(
+        log_id,
+        vec![TrustedCosigner {
+            id: cosigner_id,
+            public_key,
+        }],
+        1,
+    )
+    .map_err(|e| format!("cannot build the trust anchors from {dir}: {e}"))
+}
+
+/// The log ID and the cosigner ID in `text`, the content of `anchors.txt`: lines
+/// `log_id = <hex>` and `cosigner_id = <hex>`, each exactly once, in lowercase hex of the
+/// binary form; a `#` starts a comment, and the other lines are not read. The cosigner ID must
+/// be the CA ID of the log ID, as the CA cosigner's ID is its CA ID (draft §5.4).
+fn parse_anchor_ids(text: &str) -> Result<(TrustAnchorId, TrustAnchorId), String> {
+    let mut log_id = None;
+    let mut cosigner_id = None;
+    for (index, line) in text.lines().enumerate() {
+        let number = index + 1;
+        let line = line.split('#').next().unwrap_or_default().trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let slot = match key.trim() {
+            "log_id" => &mut log_id,
+            "cosigner_id" => &mut cosigner_id,
+            _ => continue,
+        };
+        let key = key.trim();
+        if slot.is_some() {
+            return Err(format!("line {number}: '{key}' is set a second time"));
+        }
+        let id = krypto::hex::decode(value.trim())
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| TrustAnchorId::from_binary(&bytes).map_err(|e| e.to_string()))
+            .map_err(|e| {
+                format!(
+                    "line {number}: {key} '{}' is not a trust anchor ID in lowercase hex: {e}",
+                    value.trim().escape_debug()
+                )
+            })?;
+        *slot = Some(id);
+    }
+    let log_id = log_id.ok_or("no line 'log_id = <hex>'")?;
+    let cosigner_id = cosigner_id.ok_or("no line 'cosigner_id = <hex>'")?;
+    let ca_id = ca_id_of_log_id(&log_id)?;
+    if cosigner_id != ca_id {
+        return Err(format!(
+            "the cosigner ID {} is not the CA ID {} of the log ID {}; the CA cosigner's ID is \
+             its CA ID",
+            cosigner_id.to_oid_dotted(),
+            ca_id.to_oid_dotted(),
+            log_id.to_oid_dotted()
+        ));
+    }
+    Ok((log_id, cosigner_id))
+}
+
+/// One certificate from a new CA in memory, for the tests that need a real certificate.
+#[cfg(test)]
+pub(crate) fn issue_with_new_ca(server_name: &str, validity_hours: u64) -> Result<DemoPki, String> {
+    Ok(DemoCa::create()?.issue(server_name, validity_hours)?.pki)
+}
+
+/// A demo PKI whose leaf private key and certificate are placeholder bytes, so a test that
 /// writes the PKI file writes no private key and no certificate. The file still holds the
 /// freshly generated cosigner public key and the log and cosigner IDs.
 #[cfg(test)]
 pub(crate) fn placeholder_pki(server_name: &str, validity_hours: u64) -> Result<DemoPki, String> {
-    let mut pki = issue(server_name, validity_hours)?;
+    let mut pki = issue_with_new_ca(server_name, validity_hours)?;
     pki.mtc_cert = CertificateDer::from(b"placeholder certificate".to_vec());
     pki.leaf_key_pkcs8 = b"placeholder leaf key".to_vec();
-    pki.cosigner_key_pkcs8 = b"placeholder cosigner key".to_vec();
     Ok(pki)
 }
 
@@ -560,7 +1003,7 @@ mod tests {
 
     #[test]
     fn issue_and_verify_roundtrip() {
-        let pki = issue("mtc.test", 24).expect("issue the demo PKI");
+        let pki = issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI");
         let v = merkle_works::verify_standalone_mtc(pki.mtc_cert.as_ref(), &pki.anchors)
             .expect("demo MTC must verify");
         assert_eq!(v.log_number, 1);
@@ -569,7 +1012,7 @@ mod tests {
 
     #[test]
     fn tampered_cert_is_rejected() {
-        let pki = issue("mtc.test", 24).expect("issue the demo PKI");
+        let pki = issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI");
         let mut bad = pki.mtc_cert.as_ref().to_vec();
         let n = bad.len();
         bad[n - 1] ^= 0x01; // flip a bit inside the MTCProof cosignature
@@ -578,7 +1021,7 @@ mod tests {
 
     #[test]
     fn wrong_cosigner_key_is_rejected() {
-        let pki = issue("mtc.test", 24).expect("issue the demo PKI");
+        let pki = issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI");
         let (_, other_pub) = krypto::sign::mldsa65_keypair().unwrap();
         let anchors = merkle_works::TrustAnchors::new(
             pki.anchors.log_id.clone(),
@@ -596,13 +1039,201 @@ mod tests {
     fn plain_x509_cert_is_not_an_mtc() {
         // A normal certificate (here: the log entry's own DER blob is not a cert at all,
         // so build a minimal ordinary X.509-shaped blob) must fail MTC parsing.
-        let pki = issue("mtc.test", 24).expect("issue the demo PKI");
+        let pki = issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI");
         let mut not_mtc = pki.mtc_cert.as_ref().to_vec();
         // Corrupt the outer algorithm OID so it is no longer id-alg-mtcProof.
         // Find the first OID tag 0x06 after the TBS start and change its last arc byte.
         let pos = not_mtc.windows(2).position(|w| w == [0x06, 0x08]).unwrap();
         not_mtc[pos + 1 + 7] = 0x42; // last arc 67 -> 66: OID 1.3.6.1.5.5.7.66.67, not id-alg-mtcProof
         assert!(merkle_works::verify_standalone_mtc(&not_mtc, &pki.anchors).is_err());
+    }
+
+    #[test]
+    fn ca_issuing_twice_gives_entries_0_and_1_under_the_same_anchors() {
+        let mut ca = DemoCa::create().expect("create a CA");
+        let first = ca
+            .issue("mtc.test", 24)
+            .expect("issue the first certificate");
+        let second = ca
+            .issue("mtc.test", 24)
+            .expect("issue the second certificate");
+        let anchors = ca.anchors().expect("the CA's trust anchors");
+        for (issued, index) in [(&first, 0), (&second, 1)] {
+            assert_eq!(issued.index, index);
+            assert_eq!(issued.pki.anchors.log_id, anchors.log_id);
+            assert_eq!(issued.pki.anchors.cosigners[0].id, anchors.cosigners[0].id);
+            assert_eq!(
+                issued.pki.anchors.cosigners[0].public_key,
+                anchors.cosigners[0].public_key
+            );
+            let verified =
+                merkle_works::verify_standalone_mtc(issued.pki.mtc_cert.as_ref(), &anchors)
+                    .expect("the certificate verifies against the CA's trust anchors");
+            assert_eq!(verified.log_number, LOG_NUMBER);
+            assert_eq!(verified.index, index);
+            assert_eq!(verified.serial, (1 << 48) | index);
+        }
+    }
+
+    #[test]
+    fn ca_cosigner_id_is_the_ca_id() {
+        let mut ca = DemoCa::create().expect("create a CA");
+        let issued = ca.issue("mtc.test", 24).expect("issue a certificate");
+        assert_eq!(ca_id().to_oid_dotted(), "32473.100");
+        assert_eq!(log_id().to_oid_dotted(), "32473.100.0.1");
+        assert_eq!(issued.pki.anchors.cosigners[0].id, ca_id());
+        let parsed = merkle_works::parse_mtc(issued.pki.mtc_cert.as_ref()).expect("parse");
+        let signers: Vec<TrustAnchorId> = parsed
+            .proof
+            .signatures
+            .iter()
+            .map(|signature| signature.cosigner_id.clone())
+            .collect();
+        assert_eq!(signers, vec![ca_id()]);
+    }
+
+    #[test]
+    fn issuer_is_the_ca_id_as_a_distinguished_name() {
+        let mut ca = DemoCa::create().expect("create a CA");
+        let issued = ca.issue("mtc.test", 24).expect("issue a certificate");
+        let name = ca_id().to_name_der();
+        let parsed = merkle_works::parse_mtc(issued.pki.mtc_cert.as_ref()).expect("parse");
+        assert_eq!(parsed.issuer_der, name);
+        let entry = MtcLogEntry::decode(&issued.log_entry).expect("decode the log entry");
+        let tbs = TbsCertificateLogEntry::decode(&entry.tbs_cert_entry_data)
+            .expect("decode the TBSCertificateLogEntry");
+        assert_eq!(tbs.issuer, name);
+    }
+
+    #[test]
+    fn reopened_ca_keeps_its_key_and_appends_to_its_log() {
+        let mut ca = DemoCa::create().expect("create a CA");
+        let first = ca
+            .issue("mtc.test", 24)
+            .expect("issue the first certificate");
+        // The CA's state as its directory holds it: the key, and the log file's content.
+        let key = ca
+            .cosigner_key
+            .expose(|b| krypto::SecretBuf::from_vec(b.to_vec()))
+            .expect("copy the key");
+        let log = log_record(&first.log_entry).expect("the log record");
+        let entries = parse_log(&log).expect("the log parses");
+        assert_eq!(entries, vec![first.log_entry.as_slice()]);
+
+        let mut reopened = DemoCa::from_state(key, &entries).expect("the CA reopens");
+        let second = reopened
+            .issue("mtc.test", 24)
+            .expect("issue the second certificate");
+        assert_eq!(second.index, 1);
+        let verified =
+            merkle_works::verify_standalone_mtc(second.pki.mtc_cert.as_ref(), &first.pki.anchors)
+                .expect("the second certificate verifies against the first one's anchors");
+        assert_eq!(verified.serial, (1 << 48) | 1);
+    }
+
+    #[test]
+    fn damaged_log_is_an_error_that_names_the_entry() {
+        let mut ca = DemoCa::create().expect("create a CA");
+        let first = ca.issue("mtc.test", 24).expect("issue a certificate");
+        let mut log = log_record(&first.log_entry).expect("the log record");
+        // Entry 1: a length of 16 bytes, followed by 1 byte.
+        log.extend_from_slice(&[0x10, 0x00, 0x00, 0x00, 0x01]);
+        let err = parse_log(&log).expect_err("a cut-off entry must be refused");
+        assert!(err.contains("entry 1 is cut off"), "{err}");
+    }
+
+    #[test]
+    fn existing_ca_directory_that_cannot_be_read_is_an_error_and_left_as_it_is() {
+        let dir = scratch_dir("ca-without-files");
+        let path = dir.to_str().expect("scratch path is UTF-8");
+        let Err(err) = open_or_create_ca(path) else {
+            panic!("a CA directory without its files must be an error");
+        };
+        assert!(
+            err.contains(&format!("{path}/{CA_LOG_FILE}")),
+            "error must name the file: {err}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "nothing may be written into the directory"
+        );
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn leftover_creation_directory_is_an_error_that_names_it() {
+        let parent = scratch_dir("ca-creation-left");
+        let ca_path = parent.join(CA_DIR);
+        let ca_path = ca_path.to_str().expect("scratch path is UTF-8");
+        let leftover = parent.join(".ca.tmp");
+        std::fs::create_dir(&leftover).unwrap();
+
+        let Err(err) = open_or_create_ca(ca_path) else {
+            panic!("a leftover creation directory must be an error");
+        };
+        let leftover_path = leftover.to_str().expect("scratch path is UTF-8");
+        assert!(
+            err.contains(&format!("delete {leftover_path} and run again")),
+            "{err}"
+        );
+        assert!(!std::path::Path::new(ca_path).exists(), "no CA directory");
+        assert_eq!(
+            std::fs::read_dir(&leftover).unwrap().count(),
+            0,
+            "nothing may be written into the leftover directory"
+        );
+        std::fs::remove_dir(&leftover).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+    }
+
+    #[test]
+    fn log_is_full_at_2_pow_48_minus_1_entries() {
+        assert_eq!(next_index(0), Ok(0));
+        assert_eq!(next_index((1 << 48) - 2), Ok((1 << 48) - 2));
+        let err = next_index((1 << 48) - 1).expect_err("a full log must be refused");
+        assert!(err.contains("log 1 is full"), "{err}");
+    }
+
+    #[test]
+    fn pki_file_in_the_earlier_format_is_an_error_that_says_how_to_issue_a_new_one() {
+        let pki = placeholder_pki("mtc.test", 24).expect("issue the demo PKI");
+        let mut data = encode_pki(&pki);
+        assert!(parse_pki(&data).is_ok());
+        // The earlier format had a sixth field, the CA cosigner's private key.
+        let sixth = b"placeholder cosigner key";
+        data.extend_from_slice(&(sixth.len() as u32).to_le_bytes());
+        data.extend_from_slice(sixth);
+        let Err(err) = parse_pki(&data) else {
+            panic!("a PKI file in the earlier format must be an error");
+        };
+        let err = err.to_string();
+        assert!(err.contains("in an earlier format"), "{err}");
+        assert!(err.contains("delete it and run ./demo-server.sh"), "{err}");
+    }
+
+    #[test]
+    fn public_anchor_files_give_the_log_id_and_the_ca_cosigner() {
+        let ca = DemoCa::create().expect("create a CA");
+        let anchors = ca.anchors().expect("the CA's trust anchors");
+        let (log, cosigner) =
+            parse_anchor_ids(&anchors_text(&anchors)).expect("anchors.txt parses");
+        assert_eq!(log, log_id());
+        assert_eq!(cosigner, ca_id());
+        let key = cosigner_key_from_spki(&cosigner_spki(&ca.cosigner_public_key))
+            .expect("cosigner-pub.der parses");
+        assert_eq!(key, ca.cosigner_public_key);
+    }
+
+    #[test]
+    fn public_anchors_with_a_cosigner_id_other_than_the_ca_id_are_an_error() {
+        // Log ID 32473.100.0.1, cosigner ID 32473.1.
+        let text = "log_id = 81fd59640001\ncosigner_id = 81fd5901\nquorum = 1\n";
+        let err = parse_anchor_ids(text).expect_err("another cosigner ID must be refused");
+        assert!(
+            err.contains("the cosigner ID 32473.1 is not the CA ID 32473.100"),
+            "{err}"
+        );
     }
 
     /// The path the configuration tests name in their errors; nothing is read from it.
@@ -842,7 +1473,7 @@ mod tests {
 
     #[test]
     fn issued_certificate_is_valid_for_the_given_hours() {
-        let pki = issue("mtc.test", 5).expect("issue the demo PKI");
+        let pki = issue_with_new_ca("mtc.test", 5).expect("issue the demo PKI");
         let (cn, not_before, not_after) =
             derx::cert_cn_and_validity(pki.mtc_cert.as_ref()).expect("read the certificate");
         assert_eq!(cn, "mtc.test");

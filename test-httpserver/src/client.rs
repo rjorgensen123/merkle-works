@@ -107,16 +107,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // port it connects to, come from the configuration.
     let settings = mtc::load_config(&mtc::config_file())?;
     let hostname = settings.hostname;
-    // The client trusts what the server wrote to the demo PKI file (run the server first).
-    let pki = mtc::load(&mtc::pki_file()).map_err(|e| {
-        format!(
-            "cannot read {}: {e} — run the server first",
-            mtc::pki_file()
-        )
-    })?;
-    let verifier = Arc::new(MtcVerifier {
-        anchors: pki.anchors.clone(),
-    });
+    // The client is configured with the CA's public trust anchors in the repository's
+    // test-pki/ (draft §7.1): the log ID, and the CA cosigner's ID and public key, whose
+    // signature it requires.
+    let anchors = mtc::load_public_anchors(&mtc::test_pki_dir())?;
+    let verifier = Arc::new(MtcVerifier { anchors });
     let provider = aws_lc_rs::default_provider();
     let config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?

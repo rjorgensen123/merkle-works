@@ -35,6 +35,7 @@ impl TrustAnchorId {
     pub fn from_oid_dotted(text: &str) -> Result<Self, MtcError>;
     pub fn as_bytes(&self) -> &[u8];
     pub fn to_oid_dotted(&self) -> String;
+    pub fn to_name_der(&self) -> Vec<u8>; // the ID as a PKIX Name (draft-ietf-tls-trust-anchor-ids §4.1)
 }
 ```
 

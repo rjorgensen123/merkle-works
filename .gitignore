@@ -42,10 +42,14 @@ GEMINI.md
 .agent/
 .cursor/
 
-# demo PKI with private keys, generated locally
+# demo PKI with the leaf private key, generated locally
 test-httpserver/demo-pki.bin
 # its temporary file, left behind only if the process is killed while writing
 test-httpserver/.demo-pki.bin.*.tmp
+# the demo CA's state: its cosigner private key and its issuance log
+test-httpserver/ca/
+# a new demo CA while it is built, left behind only if issue stops while creating it
+test-httpserver/.ca.tmp/
 # the demo server's local configuration, made from test-httpserver/server.conf.example
 test-httpserver/server.conf
 

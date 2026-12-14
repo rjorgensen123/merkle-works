@@ -264,7 +264,10 @@ struct DemoPki {
 fn issue() -> DemoPki {
     let ca_id = TrustAnchorId::from_oid_dotted("32473.100").unwrap();
     let log_id = TrustAnchorId::from_oid_dotted(&format!("{}.0.1", ca_id.to_oid_dotted())).unwrap();
-    let cosigner_id = TrustAnchorId::from_oid_dotted("32473.1").unwrap();
+    // The CA cosigner's ID is the CA ID (draft §5.4); the issuer is the CA ID as a
+    // distinguished name (draft §5.2.1, §6.2).
+    let cosigner_id = ca_id.clone();
+    let issuer = ca_id.to_name_der();
 
     let (leaf_key, leaf_pub) = krypto::sign::ecdsa_p256_keypair().unwrap();
     let (cosigner_key, cosigner_pub) = krypto::sign::mldsa65_keypair().unwrap();
@@ -278,7 +281,7 @@ fn issue() -> DemoPki {
 
     let entry_tbs = TbsCertificateLogEntry {
         version: Some(vec![0xa0, 0x03, 0x02, 0x01, 0x02]),
-        issuer: dn("Test MTC CA"),
+        issuer: issuer.clone(),
         validity: validity(now - 60, now + 86400),
         subject: dn("mtc.test"),
         subject_public_key_algorithm: alg_p256(),
@@ -316,7 +319,7 @@ fn issue() -> DemoPki {
     let params = MtcCertParams {
         log_number: 1,
         index,
-        issuer_der: dn("Test MTC CA"),
+        issuer_der: issuer,
         validity_der: validity(now - 60, now + 86400),
         subject_der: dn("mtc.test"),
         spki_der: spki,
