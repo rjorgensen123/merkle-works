@@ -15,17 +15,18 @@ semantic version independently of the root library crate.
   `--anchors-dir` or the built-in ones, and the `Trust Policy` line names them. A binary
   built without `test-pki/` has no built-in anchors: given no anchor option, it verifies an
   X.509 host as before and refuses a Merkle Tree Certificate with an error that says so and
-  how to configure anchors. `--bootstrap-test-pki` is retired: given, the client exits with
-  an error that says trust anchors are configured and not fetched from a server, and how to
-  configure them. A relying party is configured with its trust anchors
+  how to configure anchors; the report's `MTC VERIFICATION` line gives that reason:
+  `FAILED (no trust anchors are configured)`. `--bootstrap-test-pki` is retired: given, the
+  client exits with an error that says trust anchors are configured and not fetched from a
+  server, and how to configure them. A relying party is configured with its trust anchors
   (draft-ietf-plants-merkle-tree-certs-09 §7.1); anchors fetched from the server being
-  verified let that server choose what its own
-  certificate is checked against. Before, when no anchors were configured and the server
-  presented a Merkle Tree Certificate with a cosigner under `32473.*` (with
-  `--bootstrap-test-pki`, any cosigner), the client fetched `/test-pki/anchors.txt` and
-  `/test-pki/cosigner-pub.der` from that server over a TLS connection that did not verify
-  its certificate, verified the certificate against them on a new connection, and reported
-  `demo TOFU bootstrap`; the built-in anchors were used only by `--verify-cert`.
+  verified let that server choose what its own certificate is checked against. Before, when
+  no anchors were configured and the server presented a Merkle Tree Certificate with a
+  cosigner under `32473.*` (with `--bootstrap-test-pki`, any cosigner), the client fetched
+  `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` from that server over a TLS
+  connection that did not verify its certificate, verified the certificate against them on
+  a new connection, and reported `demo TOFU bootstrap`; the built-in anchors were used only
+  by `--verify-cert`.
 - `--timeout` is a time limit for each request as a whole (TCP connect, TLS handshake,
   sending the request and reading the response) instead of a timeout per socket connect,
   read and write, so a server that sends one byte just before each timeout can no longer
@@ -100,8 +101,9 @@ semantic version independently of the root library crate.
   tried the key bytes with every algorithm the crypto provider maps to the scheme (for
   ECDSA, both curves), and accepted RSA PKCS#1 signatures in TLS 1.3, which TLS 1.3 does
   not allow. An ML-DSA-65 signature (scheme `0x0905`) is verified by the client's own code
-  with the `ml-dsa` crate, and every other scheme by rustls; it is accepted only in TLS 1.3
-  and only when the `SubjectPublicKeyInfo` algorithm is ML-DSA-65. The scheme is also
+  with the `ml-dsa` crate, and every other scheme by rustls; an ML-DSA-65 signature is
+  accepted only in TLS 1.3 and only when the `SubjectPublicKeyInfo` algorithm is ML-DSA-65.
+  The scheme is also
   recognised as rustls decodes it from the handshake (`0x0905`): before, the client
   compared it with a value that a decoded scheme never equalled, so an ML-DSA-65 handshake
   signature was always rejected.

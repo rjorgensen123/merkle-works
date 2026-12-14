@@ -97,7 +97,7 @@ Require an MTC (reject standard X.509) or supply MTC trust anchors manually:
 .\target\release\mtc-client.exe https://mtc.test:18443 --anchors-dir ..\test-pki
 .\target\release\mtc-client.exe https://mtc.test:18443 `
   --log-id 32473.100.0.1 `
-  --cosigner 32473.1=..\test-pki\cosigner-pub.der `
+  --cosigner 32473.100=..\test-pki\cosigner-pub.der `
   --quorum 1
 ```
 
@@ -127,7 +127,7 @@ Export a server's leaf certificate or verify an offline DER/PEM MTC file:
 | `--quorum <n>` | Override required trusted cosignature count |
 | `--bootstrap-test-pki` | Retired: exits with an error that says trust anchors are configured, not fetched from a server |
 | `--mtc-only` | Reject standard X.509 certificates (require `id-alg-mtcProof`) |
-| `--inspect` | Inspect MTC or standard X.509 without enforcing trust anchors |
+| `--inspect` | Inspect MTC or standard X.509 without enforcing trust anchors. On a connection it is ignored when `--anchors-dir`, or `--log-id` with `--cosigner`, is given; otherwise it applies and a lone `--log-id`, `--cosigner` or `--quorum` is ignored. With `--verify-cert` it is ignored when any of `--anchors-dir`, `--log-id`, `--cosigner` or `--quorum` is given |
 | `--full-body` | Print the full HTTP response body without preview truncation |
 | `--dump-cert <path>` | Write the server's leaf certificate DER to `<path>` |
 | `--verify-cert <path>` | Offline verify or inspect a DER/PEM MTC file |
@@ -142,7 +142,7 @@ Export a server's leaf certificate or verify an offline DER/PEM MTC file:
 
 Design, architecture, and direction.
 
-Code and documentation written by Antigravity (AI) and Mistral Vibe (AI), guided by Roger Jørgensen.
+Code and documentation written by Antigravity, Mistral Vibe and Claude, AIs, guided by Roger Jørgensen.
 
 ## License
 

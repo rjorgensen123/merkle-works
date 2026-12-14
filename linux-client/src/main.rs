@@ -703,7 +703,7 @@ impl NonMtcPolicy {
 /// `non_mtc` says.
 #[derive(Debug)]
 struct MtcVerifier {
-    anchors: Option<TrustAnchors>,
+    anchors: TrustAnchors,
     expect_name: Option<String>,
     check_time: bool,
     non_mtc: NonMtcPolicy,
@@ -804,14 +804,12 @@ impl ServerCertVerifier for MtcVerifier {
                 }
             }
         }
-        // Cosignatures against the configured trust anchors, if we have them.
-        if let Some(anchors) = &self.anchors {
-            match merkle_works::verify_standalone_mtc(der, anchors) {
-                Ok(v) => rep.verified = Some(v),
-                Err(e) => {
-                    rep.verify_err = Some(format!("{e}"));
-                    return Err(Error::General(format!("MTC verification failed: {e}")));
-                }
+        // Cosignatures against the configured trust anchors.
+        match merkle_works::verify_standalone_mtc(der, &self.anchors) {
+            Ok(v) => rep.verified = Some(v),
+            Err(e) => {
+                rep.verify_err = Some(format!("{e}"));
+                return Err(Error::General(format!("MTC verification failed: {e}")));
             }
         }
         rep.mtc = Some(parsed);
@@ -1005,7 +1003,7 @@ fn run_mtc_like(args: &Args, require_mtc: bool) -> Result<(), String> {
     // printer (read after it).
     let report = Arc::new(Mutex::new(Report::default()));
     let verifier = Arc::new(MtcVerifier {
-        anchors: Some(anchors),
+        anchors,
         expect_name: if args.no_name_check {
             None
         } else {
@@ -1369,7 +1367,7 @@ mod tests {
     /// The TLS configuration of the `demo` mode, with the built-in trust anchors.
     fn demo_mode_config() -> ClientConfig {
         mtc_client_config(Arc::new(MtcVerifier {
-            anchors: Some(load_embedded_anchors().unwrap()),
+            anchors: load_embedded_anchors().unwrap(),
             expect_name: Some("127.0.0.1".to_string()),
             check_time: true,
             non_mtc: NonMtcPolicy::Reject,
@@ -1479,7 +1477,7 @@ mod tests {
         let parse_err = merkle_works::parse_mtc(not_an_mtc.as_ref()).unwrap_err();
         let server_name = server_name_of("example.test").unwrap();
         let verifier = |non_mtc| MtcVerifier {
-            anchors: None,
+            anchors: load_embedded_anchors().unwrap(),
             expect_name: Some("example.test".to_string()),
             check_time: true,
             non_mtc,

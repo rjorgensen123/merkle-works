@@ -52,7 +52,7 @@ Requires:
 
 Design, architecture, and direction.
 
-Code and documentation co-authored by Antigravity (agy), guided by Roger Jørgensen.
+Code and documentation co-authored by Antigravity (agy) and Claude, guided by Roger Jørgensen.
 
 ## License
 

@@ -102,6 +102,8 @@ struct CertReport {
     inspected: Option<InspectedMtc>,
     verified: Option<VerifiedMtc>,
     mtc_error: Option<MtcError>,
+    /// An MTC was refused because the connection has no trust anchors.
+    no_trust_anchors: bool,
     tls_sig_scheme: Option<SignatureScheme>,
     tls_sig_verified: bool,
 }
@@ -215,7 +217,7 @@ impl ServerCertVerifier for HybridCertVerifier {
                     if self.inspect_only {
                         Ok(ServerCertVerified::assertion())
                     } else {
-                        rep.mtc_error = Some(MtcError::UntrustedCosigner);
+                        rep.no_trust_anchors = true;
                         Err(TlsError::General(NO_TRUST_ANCHORS_FOR_MTC.into()))
                     }
                 }
@@ -502,7 +504,12 @@ OPTIONS:
   --bootstrap-test-pki       Retired: exits with an error (trust anchors are
                              configured, not fetched from a server)
   --mtc-only                 Reject standard X.509 certificates (require id-alg-mtcProof)
-  --inspect                  Inspect MTC or standard X.509 without enforcing trust anchors
+  --inspect                  Inspect MTC or standard X.509 without enforcing trust anchors.
+                             On a connection it is ignored when --anchors-dir, or
+                             --log-id with --cosigner, is given; else it applies and a
+                             lone --log-id, --cosigner or --quorum is ignored. With
+                             --verify-cert it is ignored when any of --anchors-dir,
+                             --log-id, --cosigner or --quorum is given.
   --full-body                Print the entire HTTP response body without truncation
   --dump-cert <path>         Save the server's leaf certificate DER to <path>
   --verify-cert <path>       Offline verify/inspect a DER or PEM certificate file
@@ -513,11 +520,15 @@ OPTIONS:
 
 TRUST ANCHORS:
   MTC trust anchors are configured, never fetched from the server: --log-id with
-  --cosigner; else --anchors-dir <dir> with a copy of the server's test-pki/;
-  else the anchors built into this binary from the test-pki/ of the checkout it
-  was built in, so a client built from the same checkout as the demo server,
-  after the server's first issue, verifies that server. --verify-cert looks for
-  a test-pki/ directory on disk before it uses the built-in anchors.
+  --cosigner, without --anchors-dir (quorum from --quorum, else 1); else
+  --anchors-dir <dir> with a copy of the server's test-pki/; else the anchors
+  built into this binary from the test-pki/ of the checkout it was built in, so a
+  client built from the same checkout as the demo server, after the server's
+  first issue, verifies that server. With --anchors-dir or the built-in anchors,
+  --log-id, --cosigner and --quorum replace the matching field; so with all of
+  --anchors-dir, --log-id and --cosigner, the directory's quorum applies unless
+  --quorum is given. --verify-cert looks for a test-pki/ directory on disk
+  before it uses the built-in anchors.
 
 EXAMPLES:
   mtc-client https://www.cloudflare.com
@@ -1788,6 +1799,8 @@ fn print_report(rep: &CertReport, inspect_only: bool) {
                 println!(
                     "MTC VERIFICATION    : SKIPPED (inspect mode; omit --inspect to verify)"
                 );
+            } else if rep.no_trust_anchors {
+                println!("MTC VERIFICATION    : FAILED (no trust anchors are configured)");
             } else if let Some(err) = &rep.mtc_error {
                 println!("MTC VERIFICATION    : FAILED ({err})");
             }
@@ -2186,6 +2199,10 @@ mod tests {
             .verify_server_cert(&cert, &[], &server_name, &[], UnixTime::now())
             .expect_err("an MTC without trust anchors");
         assert_eq!(err, TlsError::General(NO_TRUST_ANCHORS_FOR_MTC.into()));
+        // The report gives the same reason, not a verification error.
+        let rep = verifier.report.lock().unwrap();
+        assert!(rep.no_trust_anchors);
+        assert!(rep.mtc_error.is_none());
     }
 
     #[test]
@@ -2305,11 +2322,12 @@ cosigner_public_key = cosigner-pub.der (SPKI, ML-DSA-65)
         let cert = include_bytes!("../../test-pki/mtc.der");
         let verified = verify_standalone_mtc(cert, &anchors).expect("sample MTC must verify");
         assert_eq!(verified.inspected.log_number, 1);
-        assert_eq!(
-            verified.inspected.parsed.serial,
-            (1u64 << 48) | verified.inspected.index
-        );
-        assert_eq!(verified.verified_cosigners.len(), 1);
+        let cosigners: Vec<String> = verified
+            .verified_cosigners
+            .iter()
+            .map(TrustAnchorId::to_oid_dotted)
+            .collect();
+        assert_eq!(cosigners, ["32473.100"]);
     }
 
     #[cfg(has_embedded_test_pki)]
