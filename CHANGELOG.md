@@ -18,8 +18,9 @@ semantic versioning.
 
 - `linux-client`, `windows-client` and `android-test` have the three modes of `spec/SPEC.md`
   section 6.1 again, in order: the trust anchors fetched from the server's `/test-pki/`,
-  then the client's own trust anchors, then X.509. Their own changelogs have the details
-  (`windows-client` 0.5.0, `android-test` 0.2.3).
+  then the client's own trust anchors, then X.509. `linux-client` is run with the host
+  alone, with no mode word, and then follows that order. Their own changelogs have the
+  details (`windows-client` 0.5.0, `android-test` 0.2.3).
 
 ## [0.2.1-rc1] — 2026-12-14
 

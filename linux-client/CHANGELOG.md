@@ -8,17 +8,36 @@ independently of the root crate.
 
 ### Changed
 
-- The fetch of the trust anchors from the server had been removed, and is restored as it
-  was before: without `--anchors-dir`, `demo` and `mtc` fetch `/test-pki/anchors.txt` and
+- The client is run with the host alone, `mtc-linux-client <host[:port][/path]> [options]`,
+  and then does what the `mtc` mode does, in the order of `spec/SPEC.md` section 6.1: it
+  verifies an MTC with the trust anchors fetched from the server's `/test-pki/`, with its
+  own trust anchors when it cannot fetch them or they are not valid trust anchors, and
+  verifies a certificate that is not an MTC as X.509 against the system root store. Only
+  the first argument is taken as a mode word, and only when it is exactly `demo`, `mtc` or
+  `x509`, so a host such as `demo.example.com` is a host; given as the first argument, the
+  three mode words work as they did. In any other position such a word is the host, or an
+  unexpected argument after the host. Run with no argument, the client prints `Error:
+  missing target host[:port] (demo defaults to 127.0.0.1:18443)` and the usage. The help
+  text, the README, the root README and the client line `demo-server.sh` prints use the
+  form without a mode word. Before, a mode word was required, and was taken in any
+  position: without one the client printed `Error: missing mode (demo | mtc | x509)` and
+  the usage.
+- The fetch of the trust anchors from the server had been removed, and is restored: without
+  `--anchors-dir`, `demo` and `mtc` fetch `/test-pki/anchors.txt` and
   `/test-pki/cosigner-pub.der` from the server, the only two paths the fetch allows, over a
   TLS connection whose certificate is not verified, and verify the server's certificate
   against the anchors built from them. When a fetch fails, they use the anchors built into
-  the binary from the `test-pki/` of the checkout it was built in; fetched files that do not
-  make valid trust anchors stop the run with an error. With `--anchors-dir`, its anchors
-  are used and nothing is fetched. The `Trust anchors` line names the source, for fetched
-  anchors `bootstrapped from https://<host>/test-pki/`. The fetch is restored because it is
-  the first step of the flow between the demo server and the test clients in
-  `spec/SPEC.md` section 6.1.
+  the binary from the `test-pki/` of the checkout it was built in. Fetched files that do
+  not make valid trust anchors are reported in a line `/test-pki/ anchors  : not valid
+  (<reason>); using the client's own trust anchors`, and the built-in anchors are used. A
+  server that cannot be reached during the fetch (DNS resolution, the time limit or the TCP
+  connect) stops the run with that error. With `--anchors-dir`, its anchors are used and
+  nothing is fetched. The `Trust anchors` line names the source, for fetched anchors
+  `bootstrapped from https://<host>/test-pki/`. The fetch is restored because it is the
+  first step of the flow between the demo server and the test clients in `spec/SPEC.md`
+  section 6.1, and these two outcomes follow `windows-client`. Before the removal, fetched
+  files that were not valid trust anchors stopped the run, and a server that could not be
+  reached fell through to the built-in anchors.
 - `--timeout` is a time limit for each request as a whole (TCP connect, TLS handshake,
   sending the request and reading the response) instead of a timeout per socket connect,
   read and write, so a server that sends one byte just before each timeout can no longer

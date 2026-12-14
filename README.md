@@ -86,7 +86,7 @@ server's own machine use `127.0.0.1`.
 **Linux** ([`linux-client/`](linux-client/README.md)):
 
 ```sh
-cargo run --release --manifest-path linux-client/Cargo.toml -- demo 192.0.2.10:18443 --sni mtc.test
+cargo run --release --manifest-path linux-client/Cargo.toml -- 192.0.2.10:18443 --sni mtc.test
 ```
 
 **Windows** ([`windows-client/`](windows-client/README.md)):
@@ -124,7 +124,7 @@ cargo build --release --manifest-path windows-client/Cargo.toml    # windows-cli
 and is then run like any other program, with the same arguments as above:
 
 ```sh
-linux-client/target/release/mtc-linux-client demo 192.0.2.10:18443 --sni mtc.test
+linux-client/target/release/mtc-linux-client 192.0.2.10:18443 --sni mtc.test
 ```
 
 ```powershell

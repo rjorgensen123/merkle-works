@@ -232,7 +232,7 @@ if [ -n "$address" ]; then
                     client_host=127.0.0.1
                 fi
                 echo "a client on this machine:"
-                echo "  $cargo_text run --release --manifest-path linux-client/Cargo.toml -- demo $client_host:$port --sni $hostname"
+                echo "  $cargo_text run --release --manifest-path linux-client/Cargo.toml -- $client_host:$port --sni $hostname"
             fi
             ;;
     esac

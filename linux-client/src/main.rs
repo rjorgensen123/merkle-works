@@ -2,21 +2,30 @@
 //! mtc-linux-client — Linux test client for Merkle Tree Certificates, built on the
 //! mtc-works crate itself (same logic as the windows-client, but links the real crate).
 //!
-//! Three modes:
-//! - `demo`  — our own files: the demo trust anchors from `--anchors-dir`, otherwise
-//!   fetched over TLS from the origin's allowlisted `/test-pki/` paths, and when a fetch
-//!   fails, those built into the binary from the repository's `test-pki/` at build time
-//!   (the flow of `spec/SPEC.md` section 6.1); then a verified TLS connection checking the
-//!   standalone MTC (revoked serial ranges, issuer is the CA ID, inclusion proof, the CA
-//!   cosigner's signature and the cosigner quorum), the subject CN against the SNI name, and
-//!   the validity window.
-//! - `mtc`   — any host on the internet: reads the presented certificate; if it is an
-//!   MTC (id-alg-mtcProof) it parses and shows the proof and verifies the MTC with the crate,
-//!   as above, against trust anchors found the same way; if not, verifies it as X.509
-//!   against the system root store as `x509` does (chain, server name, validity time), and
-//!   shows the X.509 view.
-//! - `x509`  — plain certificate: HTTPS GET verified against the system root store,
-//!   printing the certificate chain.
+//! The client is run with the host alone, `mtc-linux-client <host[:port][/path]>` (default
+//! port 443), and follows the flow of `spec/SPEC.md` section 6.1:
+//! 1. Without `--anchors-dir`, it fetches the two files the server publishes,
+//!    `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` (allowlisted), and verifies
+//!    the server's certificate as an MTC with them. When the server cannot be reached (DNS
+//!    resolution, the time limit or the TCP connect), the run stops with that error.
+//! 2. If it cannot fetch them, or they are not valid trust anchors, it verifies the
+//!    certificate as an ordinary MTC, with the trust anchors the client has itself: those in
+//!    `--anchors-dir`, otherwise those built into the binary from the repository's
+//!    `test-pki/` at build time.
+//! 3. If the certificate is not an MTC (id-alg-mtcProof), it takes it to be an X.509
+//!    certificate and verifies it as one against the system root store, as `x509` does
+//!    (chain, server name, validity time), and shows the X.509 view.
+//!
+//! An MTC is verified with the crate (revoked serial ranges, issuer is the CA ID, inclusion
+//! proof, the CA cosigner's signature and the cosigner quorum), with the subject CN against
+//! the SNI name and the validity window.
+//!
+//! A mode word as the first argument restricts the same client to one behaviour:
+//! - `demo`  — steps 1 and 2 only: a certificate that is not an MTC is rejected. The host
+//!   defaults to the demo server, `127.0.0.1:18443`.
+//! - `mtc`   — the same as the host alone.
+//! - `x509`  — step 3 only: HTTPS GET verified against the system root store, printing the
+//!   certificate chain.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream, ToSocketAddrs};
@@ -70,31 +79,42 @@ fn print_usage() {
         "mtc-linux-client {VERSION} — MTC test client (built on mtc-works)\n\
          \n\
          USAGE:\n\
+         \x20 mtc-linux-client <host[:port][/path]>           [options]\n\
          \x20 mtc-linux-client demo  [host[:port][/path]] [options]\n\
          \x20 mtc-linux-client mtc   <host[:port][/path]>     [options]\n\
          \x20 mtc-linux-client x509  <host[:port][/path]>     [options]\n\
          \n\
-         MODES:\n\
-         \x20 demo   our own files: the demo trust anchors (see TRUST ANCHORS), then a verified\n\
-         \x20        TLS connection checking the standalone MTC, the subject CN vs SNI, and\n\
-         \x20        the validity window. Default target: 127.0.0.1:18443 (the demo server);\n\
-         \x20        the demo certificate is issued for the host name in the server's\n\
-         \x20        server.conf ('mtc.test' in its example file); pass it with --sni.\n\
-         \x20 mtc    any internet host (default port 443): reads the presented cert;\n\
-         \x20        if it is an MTC, shows the proof and verifies its cosignatures against\n\
-         \x20        the trust anchors; otherwise verifies it as x509 does,\n\
-         \x20        against the system roots, and shows the x509 view.\n\
-         \x20 x509   plain certificate: HTTPS GET verified against the system roots,\n\
-         \x20        prints the certificate chain.\n\
+         With the host alone (default port 443), the client follows the flow of\n\
+         spec/SPEC.md section 6.1:\n\
+         \x20 1. It fetches the two files the server publishes (see TRUST ANCHORS) and\n\
+         \x20    verifies the server's certificate as an MTC with them. When the server\n\
+         \x20    cannot be reached, the run stops with that error.\n\
+         \x20 2. If it cannot fetch them, or they are not valid trust anchors, it verifies\n\
+         \x20    the certificate as an ordinary MTC, with the trust anchors the client has\n\
+         \x20    itself.\n\
+         \x20 3. If the certificate is not an MTC, it takes it to be an X.509 certificate\n\
+         \x20    and verifies it as one, against the system roots, and shows the x509 view.\n\
+         An MTC is verified with its proof and cosignatures, the subject CN vs SNI, and\n\
+         the validity window.\n\
          \n\
-         TRUST ANCHORS (demo, mtc; the flow is in spec/SPEC.md section 6.1):\n\
+         MODES (a mode word as the first argument restricts the client to one behaviour):\n\
+         \x20 demo   steps 1 and 2 only: a certificate that is not an MTC is rejected.\n\
+         \x20        Default target: 127.0.0.1:18443 (the demo server); the demo\n\
+         \x20        certificate is issued for the host name in the server's server.conf\n\
+         \x20        ('mtc.test' in its example file); pass it with --sni.\n\
+         \x20 mtc    the same as the host alone.\n\
+         \x20 x509   step 3 only: plain certificate, HTTPS GET verified against the system\n\
+         \x20        roots, prints the certificate chain.\n\
+         \n\
+         TRUST ANCHORS (host alone, demo, mtc):\n\
          \x20 a copy of the server's test-pki/ given with --anchors-dir DIR; otherwise\n\
          \x20 /test-pki/anchors.txt and /test-pki/cosigner-pub.der fetched from the\n\
-         \x20 server, over TLS whose peer certificate is not verified for this fetch;\n\
-         \x20 fetched files that do not make valid trust anchors stop the run. When a\n\
-         \x20 fetch fails: the anchors built into this binary from the test-pki/ of the\n\
-         \x20 checkout it was built in, so a client built from the same checkout as the\n\
-         \x20 demo server, after the server's first issue, verifies that server.\n\
+         \x20 server, over TLS whose peer certificate is not verified for this fetch; a\n\
+         \x20 server that cannot be reached (DNS, time limit, TCP connect) stops the run.\n\
+         \x20 When a fetch fails, or the fetched files do not make valid trust anchors\n\
+         \x20 (a line says so): the anchors built into this binary from the test-pki/ of\n\
+         \x20 the checkout it was built in, so a client built from the same checkout as\n\
+         \x20 the demo server, after the server's first issue, verifies that server.\n\
          \n\
          OPTIONS:\n\
          \x20 --sni NAME                SNI / Host header override\n\
@@ -107,8 +127,8 @@ fn print_usage() {
     );
 }
 
-fn parse_args() -> Result<Args, String> {
-    let mut mode = None;
+/// The arguments after the program name. Without a mode word the client runs as `mtc` does.
+fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut target = None;
     let mut args = Args {
         mode: Mode::Demo,
@@ -120,17 +140,20 @@ fn parse_args() -> Result<Args, String> {
         no_name_check: false,
         no_time_check: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = argv.into_iter().peekable();
+    // A mode word is taken only as the first argument.
+    let mode = match it.peek().map(String::as_str) {
+        Some("demo") => Some(Mode::Demo),
+        Some("mtc") => Some(Mode::Mtc),
+        Some("x509") => Some(Mode::X509),
+        _ => None,
+    };
+    if mode.is_some() {
+        it.next();
+    }
     while let Some(a) = it.next() {
         match a.as_str() {
             "-h" | "--help" => return Err("help".to_string()),
-            "demo" | "mtc" | "x509" if mode.is_none() => {
-                mode = Some(match a.as_str() {
-                    "demo" => Mode::Demo,
-                    "mtc" => Mode::Mtc,
-                    _ => Mode::X509,
-                });
-            }
             "--sni" => args.sni = Some(it.next().ok_or("--sni needs a value")?),
             "--path" => args.path = Some(it.next().ok_or("--path needs a value")?),
             "--anchors-dir" => {
@@ -152,7 +175,7 @@ fn parse_args() -> Result<Args, String> {
             _ => return Err(format!("unexpected argument '{a}'")),
         }
     }
-    args.mode = mode.ok_or("missing mode (demo | mtc | x509)")?;
+    args.mode = mode.unwrap_or(Mode::Mtc);
     args.target = Some(match target {
         Some(t) => t,
         None if args.mode == Mode::Demo => "127.0.0.1:18443".to_string(),
@@ -541,14 +564,10 @@ impl Write for DeadlineStream {
     }
 }
 
-/// Connects for one request. The returned stream carries the request's time limit, which
-/// runs from the TCP connect until the response has been read.
-fn tls_connect(
-    addr: &str,
-    server_name: ServerName<'static>,
-    timeout: Duration,
-    config: Arc<ClientConfig>,
-) -> Result<StreamOwned<ClientConnection, DeadlineStream>, String> {
+/// Resolves `addr` and opens a TCP connection to it for one request. The returned stream
+/// carries the request's time limit, which runs from the TCP connect until the response has
+/// been read.
+fn tcp_connect(addr: &str, timeout: Duration) -> Result<DeadlineStream, String> {
     let sock = addr
         .to_socket_addrs()
         .map_err(|e| format!("DNS resolve '{addr}': {e}"))?
@@ -560,8 +579,20 @@ fn tls_connect(
     let connect_time = deadline.remaining().unwrap_or(Duration::ZERO);
     let tcp = TcpStream::connect_timeout(&sock, connect_time)
         .map_err(|e| deadline.io_error(&format!("TCP connect {addr}"), e))?;
+    Ok(DeadlineStream { tcp, deadline })
+}
+
+/// Connects for one request. The returned stream carries the request's time limit, which
+/// runs from the TCP connect until the response has been read.
+fn tls_connect(
+    addr: &str,
+    server_name: ServerName<'static>,
+    timeout: Duration,
+    config: Arc<ClientConfig>,
+) -> Result<StreamOwned<ClientConnection, DeadlineStream>, String> {
+    let sock = tcp_connect(addr, timeout)?;
     let conn = ClientConnection::new(config, server_name).map_err(|e| format!("TLS init: {e}"))?;
-    Ok(StreamOwned::new(conn, DeadlineStream { tcp, deadline }))
+    Ok(StreamOwned::new(conn, sock))
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -932,16 +963,31 @@ fn mtc_client_config(verifier: Arc<MtcVerifier>) -> Result<ClientConfig, String>
         .with_no_client_auth())
 }
 
+/// Fetches `path`, one of the two published trust anchor files, from the server at `addr`.
+/// The outer error is a connection error: the server cannot be reached (DNS resolution, the
+/// time limit or the TCP connect). The inner error is a fetch that failed once the server
+/// was reached.
 fn bootstrap_get(
     addr: &str,
     server_name: ServerName<'static>,
     host_header: &str,
     path: &str,
     timeout: Duration,
-) -> Result<Vec<u8>, String> {
+) -> Result<Result<Vec<u8>, String>, String> {
     if !is_allowed_bootstrap_path(path) {
-        return Err(format!("path not in the bootstrap allowlist: {path}"));
+        return Ok(Err(format!("path not in the bootstrap allowlist: {path}")));
     }
+    let tcp = tcp_connect(addr, timeout)?;
+    Ok(bootstrap_get_over(tcp, server_name, host_header, path))
+}
+
+/// The fetch of [`bootstrap_get`] over the TCP connection `tcp`.
+fn bootstrap_get_over(
+    tcp: DeadlineStream,
+    server_name: ServerName<'static>,
+    host_header: &str,
+    path: &str,
+) -> Result<Vec<u8>, String> {
     let algs = provider().signature_verification_algorithms;
     let config = ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_safe_default_protocol_versions()
@@ -949,7 +995,9 @@ fn bootstrap_get(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoVerify { algs }))
         .with_no_client_auth();
-    let mut tls = tls_connect(addr, server_name, timeout, Arc::new(config))?;
+    let conn = ClientConnection::new(Arc::new(config), server_name)
+        .map_err(|e| format!("TLS init: {e}"))?;
+    let mut tls = StreamOwned::new(conn, tcp);
     eprintln!("bootstrap: fetching {path} (TLS peer certificate NOT verified — public file)");
     let (code, body) = http_get(&mut tls, host_header, path, MAX_BODY_BYTES)?;
     if code != 200 {
@@ -958,8 +1006,19 @@ fn bootstrap_get(
     Ok(body)
 }
 
+/// The trust anchors in the two files fetched from the server.
+fn build_fetched_anchors(
+    anchors_txt: &[u8],
+    cosigner_pub_der: &[u8],
+) -> Result<TrustAnchors, String> {
+    let text = std::str::from_utf8(anchors_txt).map_err(|_| "anchors.txt not UTF-8")?;
+    build_anchors(text, cosigner_pub_der)
+}
+
 /// Resolve anchors for demo/mtc: --anchors-dir, else bootstrap from the origin, else
-/// the embedded test-pki copy. Returns (anchors, human-readable source).
+/// the embedded test-pki copy. Returns (anchors, human-readable source). A connection
+/// error during the fetch is returned; a fetch that fails, or fetched files that are not
+/// valid trust anchors, fall through to the embedded copy.
 fn resolve_anchors(
     args: &Args,
     addr: &str,
@@ -979,23 +1038,26 @@ fn resolve_anchors(
             host_header,
             BOOTSTRAP_ANCHORS_PATH,
             timeout,
-        );
+        )?;
         let der = bootstrap_get(
             addr,
             server_name.clone(),
             host_header,
             BOOTSTRAP_COSIGNER_PUB_PATH,
             timeout,
-        );
+        )?;
         if let (Ok(txt), Ok(der)) = (txt, der) {
-            let a = build_anchors(
-                std::str::from_utf8(&txt).map_err(|_| "anchors.txt not UTF-8")?,
-                &der,
-            )?;
-            return Ok((
-                a,
-                format!("bootstrapped from https://{host_header}/test-pki/"),
-            ));
+            match build_fetched_anchors(&txt, &der) {
+                Ok(a) => {
+                    return Ok((
+                        a,
+                        format!("bootstrapped from https://{host_header}/test-pki/"),
+                    ));
+                }
+                Err(reason) => println!(
+                    "/test-pki/ anchors  : not valid ({reason}); using the client's own trust anchors"
+                ),
+            }
         }
     }
     let a = load_embedded_anchors()?;
@@ -1219,7 +1281,7 @@ fn run_x509(args: &Args) -> Result<(), String> {
 }
 
 fn main() {
-    let args = match parse_args() {
+    let args = match parse_args(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             if e == "help" {
@@ -1256,6 +1318,57 @@ mod tests {
             changelog.contains(&heading),
             "CHANGELOG.md has no «{heading}» entry"
         );
+    }
+
+    fn parse(argv: &[&str]) -> Result<Args, String> {
+        parse_args(argv.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn host_alone_runs_the_automatic_order() {
+        // `Mode::Mtc` runs `run_mtc_like` with the fetch allowed and MTC not required.
+        let args = parse(&["192.0.2.10:18443", "--sni", "mtc.test"]).unwrap();
+        assert!(args.mode == Mode::Mtc);
+        assert_eq!(args.target.as_deref(), Some("192.0.2.10:18443"));
+        assert_eq!(args.sni.as_deref(), Some("mtc.test"));
+    }
+
+    #[test]
+    fn each_mode_word_selects_its_mode() {
+        for (word, mode) in [
+            ("demo", Mode::Demo),
+            ("mtc", Mode::Mtc),
+            ("x509", Mode::X509),
+        ] {
+            let args = parse(&[word, "example.test"]).unwrap();
+            assert!(args.mode == mode, "{word}");
+            assert_eq!(args.target.as_deref(), Some("example.test"), "{word}");
+        }
+        let demo = parse(&["demo"]).unwrap();
+        assert!(demo.mode == Mode::Demo);
+        assert_eq!(demo.target.as_deref(), Some("127.0.0.1:18443"));
+    }
+
+    #[test]
+    fn host_that_starts_with_a_mode_word_is_a_host() {
+        for host in ["demo.example.com", "mtc.example.com", "x509.example.com"] {
+            let args = parse(&[host]).unwrap();
+            assert!(args.mode == Mode::Mtc, "{host}");
+            assert_eq!(args.target.as_deref(), Some(host));
+        }
+    }
+
+    #[test]
+    fn mode_word_is_taken_only_as_the_first_argument() {
+        // After the host, a mode word is a second positional argument.
+        assert_eq!(
+            parse(&["example.test", "demo"]).err().as_deref(),
+            Some("unexpected argument 'demo'")
+        );
+        // After an option, with no host before it, it is the host.
+        let args = parse(&["--sni", "mtc.test", "x509"]).unwrap();
+        assert!(args.mode == Mode::Mtc);
+        assert_eq!(args.target.as_deref(), Some("x509"));
     }
 
     #[test]
@@ -1343,9 +1456,18 @@ mod tests {
 
     #[test]
     fn anchors_are_the_built_in_ones_without_anchors_dir() {
-        // Nothing listens at the server's address, so the fetch from the server fails and
-        // the built-in anchors are used.
-        let (anchors, source) = resolve_anchors_at(&demo_args(None), &refused_addr()).unwrap();
+        // The server accepts the TCP connection of each of the two fetches and closes it,
+        // so both fetches fail after the server was reached, and the built-in anchors are
+        // used.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let closing_server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                drop(listener.accept().unwrap());
+            }
+        });
+        let (anchors, source) = resolve_anchors_at(&demo_args(None), &addr).unwrap();
+        closing_server.join().unwrap();
         assert_eq!(source, "embedded test-pki/ copy");
         let (log_id, cosigner_id, quorum) = parse_anchors_txt(EMBEDDED_ANCHORS_TXT).unwrap();
         // The CA ID is the log ID without its last two arcs, `0` and the log number 1.
@@ -1370,6 +1492,29 @@ mod tests {
         let err = resolve_anchors_at(&demo_args(Some(dir.clone())), &refused_addr()).unwrap_err();
         let expected = format!("{}: ", dir.join("anchors.txt").display());
         assert!(err.starts_with(&expected), "{err}");
+    }
+
+    #[test]
+    fn connection_error_during_the_fetch_stops_the_run() {
+        let addr = refused_addr();
+        let err = resolve_anchors_at(&demo_args(None), &addr).unwrap_err();
+        assert!(err.starts_with(&format!("TCP connect {addr}: ")), "{err}");
+    }
+
+    #[test]
+    fn fetched_files_that_are_not_valid_trust_anchors_are_refused() {
+        assert_eq!(
+            build_fetched_anchors(b"\xff\xfe", EMBEDDED_COSIGNER_PUB_DER).unwrap_err(),
+            "anchors.txt not UTF-8"
+        );
+        assert_eq!(
+            build_fetched_anchors(EMBEDDED_ANCHORS_TXT.as_bytes(), b"not a key").unwrap_err(),
+            "short spki"
+        );
+        assert!(
+            build_fetched_anchors(EMBEDDED_ANCHORS_TXT.as_bytes(), EMBEDDED_COSIGNER_PUB_DER)
+                .is_ok()
+        );
     }
 
     #[test]
