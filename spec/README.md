@@ -24,7 +24,6 @@ draft and its deployment that SPEC.md cites as **MTC §n**.
 | [THREAT-MODEL.md](THREAT-MODEL.md) | what is protected, against whom, what is promised and under which conditions, what is the caller's |
 | [SURVEY-plants-mtc.md](SURVEY-plants-mtc.md) | the draft (identity, revision, mechanism, wire formats) and the deployment status, with sources |
 
-Each document names at its top the version of merkle-works and the draft revision it
-describes.
+Each document names the draft revision it describes.
 
-This code and its documentation were written by Mistral Vibe and Antigravity (agy), AIs, guided by Roger Jørgensen.
+This code and its documentation were written by Mistral Vibe, Antigravity (agy) and Claude, AIs, guided by Roger Jørgensen.
