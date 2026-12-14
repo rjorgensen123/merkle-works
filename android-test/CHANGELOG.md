@@ -8,6 +8,8 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-14
+
 ### Changed
 
 - A network fetch that verifies a server's MTC verifies it against the trust anchors
