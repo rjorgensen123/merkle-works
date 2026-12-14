@@ -21,8 +21,12 @@ The client connects directly and selects verification based on the server's leaf
 certificate `signatureAlgorithm`:
 
 - **Merkle Tree Certificate (`id-alg-mtcProof`, OID `1.3.6.1.5.5.7.6.67`):**
-  1. Verifies the TLS 1.3/1.2 `CertificateVerify` handshake signature directly against
-     the leaf `SubjectPublicKeyInfo` (ECDSA, Ed25519, RSA, or ML-DSA-65).
+  1. Verifies the TLS 1.3/1.2 `CertificateVerify` handshake signature with the key and the
+     algorithm of the leaf `SubjectPublicKeyInfo`. ECDSA, Ed25519 and RSA are checked by
+     rustls, which also rejects a scheme the TLS version does not allow, such as RSA
+     PKCS#1 in TLS 1.3. An ML-DSA-65 signature, which the crypto provider does not cover,
+     is accepted only in TLS 1.3 and only when the `SubjectPublicKeyInfo` algorithm is
+     ML-DSA-65 (`2.16.840.1.101.3.4.3.18`).
   2. Checks `id-alg-mtcProof` in both outer certificate and `TBSCertificate`, enforces
      the serial rule `(log_number << 48) | index`, and decodes `MTCProof` with strict
      cosigner ordering.

@@ -75,6 +75,19 @@ semantic version independently of the root library crate.
   and a backslash becomes `\\`; a line break in the response, LF or CRLF, is printed as a
   line feed. Before, a server could send control characters and terminal escape sequences
   straight to the terminal.
+- The TLS handshake signature of a certificate that the WebPKI verifier does not check (a
+  Merkle Tree Certificate, and any certificate on the `/test-pki/` bootstrap fetch) is
+  checked by rustls's `verify_tls13_signature` and `verify_tls12_signature` with the key
+  and the algorithm of the certificate's `SubjectPublicKeyInfo`, so a signature is
+  accepted only from the kind of key the certificate names and only in a scheme the TLS
+  version allows; a failed check gives the rustls error. Before, the client dropped the
+  algorithm of the `SubjectPublicKeyInfo`, tried the key bytes with every algorithm the
+  crypto provider maps to the scheme (for ECDSA, both curves), and accepted RSA PKCS#1
+  signatures in TLS 1.3, which TLS 1.3 does not allow. An ML-DSA-65 signature (scheme
+  `0x0905`), which the provider does not cover, is accepted only in TLS 1.3 and only when
+  the `SubjectPublicKeyInfo` algorithm is ML-DSA-65. The scheme is also recognised as rustls decodes it from the handshake
+  (`0x0905`): before, the client compared it with a value that a decoded scheme never equalled,
+  so an ML-DSA-65 handshake signature was always rejected.
 
 ## [0.4.0] — 2026-12-13
 

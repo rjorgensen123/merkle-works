@@ -76,6 +76,16 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
 - Trust anchors bootstrapped from the server (`bootstrappedAnchors`) are returned only with
   a successful fetch result, so a fetch that fails does not hand back anchors for the app to
   store for that origin.
+- The TLS handshake signature, on the main fetch and on each bootstrap fetch, is checked by
+  rustls's `verify_tls13_signature` and `verify_tls12_signature` with the key and the
+  algorithm of the certificate's `SubjectPublicKeyInfo`, so a signature is accepted only
+  from the kind of key the certificate names and only in a scheme the TLS version allows; a
+  failed check gives the rustls error. Before, the Rust core dropped the algorithm of the
+  `SubjectPublicKeyInfo`, tried the key bytes with every algorithm the crypto provider maps
+  to the scheme (for ECDSA, both curves), and accepted RSA PKCS#1 signatures in TLS 1.3,
+  which TLS 1.3 does not allow. An ML-DSA-65 signature (scheme `0x0905`), which the
+  provider does not cover, is accepted only in TLS 1.3 and only when the
+  `SubjectPublicKeyInfo` algorithm is ML-DSA-65.
 
 ## [0.2.1] — 2026-12-13
 

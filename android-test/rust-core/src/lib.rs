@@ -39,7 +39,10 @@ use crate::mtc::der;
 use crate::mtc::error::MtcError;
 
 /// TLS 1.3 SignatureScheme code point for ML-DSA-65 (draft-ietf-tls-mldsa).
-const SIG_SCHEME_MLDSA65: SignatureScheme = SignatureScheme::Unknown(0x0905);
+const SIG_SCHEME_MLDSA65: SignatureScheme = SignatureScheme::ML_DSA_65;
+
+/// Algorithm OID of an ML-DSA-65 key in a `SubjectPublicKeyInfo` (`id-ml-dsa-65`).
+const ID_ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
 
 /// Version of the Android Rust core crate.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -426,7 +429,7 @@ impl ServerCertVerifier for BootstrapServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls_handshake_sig_raw(&self.algs, message, cert, dss)
+        verify_tls_handshake_sig_raw(&self.algs, message, cert, dss, false)
     }
 
     fn verify_tls13_signature(
@@ -435,7 +438,7 @@ impl ServerCertVerifier for BootstrapServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_tls_handshake_sig_raw(&self.algs, message, cert, dss)
+        verify_tls_handshake_sig_raw(&self.algs, message, cert, dss, true)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -456,37 +459,53 @@ fn verify_tls_handshake_sig_raw(
     message: &[u8],
     cert: &CertificateDer<'_>,
     dss: &DigitallySignedStruct,
+    is_tls13: bool,
 ) -> Result<HandshakeSignatureValid, TlsError> {
     let spki_der = extract_spki_from_x509(cert.as_ref())
         .map_err(|e| TlsError::General(format!("Failed to extract SPKI: {e}")))?;
-    let (_oid, pk_bytes) =
+    let (spki_alg_oid, pk_bytes) =
         parse_spki(&spki_der).map_err(|e| TlsError::General(format!("Invalid SPKI: {e}")))?;
 
-    let verified = if dss.scheme == SIG_SCHEME_MLDSA65 {
-        verify_mldsa65_raw(&pk_bytes, message, dss.signature()).is_ok()
+    // ML-DSA-65 is checked here. rustls checks every other scheme: it rejects one the TLS
+    // version does not allow, and verifies with the key and the algorithm of the SPKI.
+    if dss.scheme == SIG_SCHEME_MLDSA65 {
+        verify_mldsa65_handshake_sig(message, dss, &spki_alg_oid, &pk_bytes, is_tls13)
+    } else if is_tls13 {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, algs)
     } else {
-        let mut ok = false;
-        for (scheme, alg_list) in algs.mapping {
-            if *scheme == dss.scheme {
-                for alg in *alg_list {
-                    if alg.verify_signature(&pk_bytes, message, dss.signature()).is_ok() {
-                        ok = true;
-                        break;
-                    }
-                }
-            }
-        }
-        ok
-    };
-
-    if verified {
-        Ok(HandshakeSignatureValid::assertion())
-    } else {
-        Err(TlsError::General(format!(
-            "TLS handshake signature verification failed for scheme {:?}",
-            dss.scheme
-        )))
+        rustls::crypto::verify_tls12_signature(message, cert, dss, algs)
     }
+}
+
+/// Verifies an ML-DSA-65 handshake signature, which the crypto provider does not cover. It is
+/// accepted in TLS 1.3 only, and only from a certificate whose `SubjectPublicKeyInfo`
+/// algorithm is ML-DSA-65.
+fn verify_mldsa65_handshake_sig(
+    message: &[u8],
+    dss: &DigitallySignedStruct,
+    spki_alg_oid: &str,
+    public_key: &[u8],
+    is_tls13: bool,
+) -> Result<HandshakeSignatureValid, TlsError> {
+    if !is_tls13 {
+        return Err(TlsError::General(
+            "ML-DSA-65 handshake signature rejected in TLS 1.2: the scheme is accepted in TLS 1.3 only"
+                .into(),
+        ));
+    }
+    if spki_alg_oid != ID_ML_DSA_65_OID {
+        return Err(TlsError::General(format!(
+            "ML-DSA-65 handshake signature rejected: the certificate's SubjectPublicKeyInfo algorithm is {spki_alg_oid}, not ML-DSA-65 ({ID_ML_DSA_65_OID})"
+        )));
+    }
+    verify_mldsa65_raw(public_key, message, dss.signature())
+        .map(|()| HandshakeSignatureValid::assertion())
+        .map_err(|_| {
+            TlsError::General(format!(
+                "TLS handshake signature verification failed for scheme {:?}",
+                dss.scheme
+            ))
+        })
 }
 
 fn fetch_bootstrap_file(
@@ -799,7 +818,7 @@ impl ServerCertVerifier for MtcServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        self.verify_handshake_sig(message, cert, dss)
+        self.verify_handshake_sig(message, cert, dss, false)
     }
 
     fn verify_tls13_signature(
@@ -808,7 +827,7 @@ impl ServerCertVerifier for MtcServerCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        self.verify_handshake_sig(message, cert, dss)
+        self.verify_handshake_sig(message, cert, dss, true)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -822,12 +841,13 @@ impl MtcServerCertVerifier {
         message: &[u8],
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
+        is_tls13: bool,
     ) -> Result<HandshakeSignatureValid, TlsError> {
         {
             let mut rep = self.report.lock().unwrap();
             rep.tls_sig_scheme = Some(dss.scheme);
         }
-        let res = verify_tls_handshake_sig_raw(&self.algs, message, cert, dss);
+        let res = verify_tls_handshake_sig_raw(&self.algs, message, cert, dss, is_tls13);
         if res.is_ok() {
             self.report.lock().unwrap().tls_sig_verified = true;
         }
@@ -2534,6 +2554,174 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(field)
             );
+        }
+    }
+
+    /// The DER content of the OID `id-ml-dsa-65`, 2.16.840.1.101.3.4.3.18.
+    const ML_DSA_65_OID_DER: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
+
+    /// The DER content of the OID `id-Ed25519`, 1.3.101.112.
+    const ED25519_OID_DER: [u8; 3] = [0x2b, 0x65, 0x70];
+
+    /// The content a TLS 1.3 server signs in `CertificateVerify`, as a stand-in.
+    const HANDSHAKE_MESSAGE: &[u8] = b"example TLS 1.3 CertificateVerify content";
+
+    /// A `SubjectPublicKeyInfo` with the algorithm `oid`, without parameters, and the key
+    /// `public_key`.
+    fn spki_with(oid: &[u8], public_key: &[u8]) -> Vec<u8> {
+        let algorithm = der::tlv(der::TAG_SEQUENCE, &der::tlv(0x06, oid));
+        let key = der::tlv(0x03, &[&[0x00][..], public_key].concat());
+        der::tlv(der::TAG_SEQUENCE, &[algorithm, key].concat())
+    }
+
+    /// A Merkle Tree Certificate for `example.test` with the subject key `spki_der`, built in
+    /// memory.
+    fn mtc_with_spki(spki_der: &[u8]) -> CertificateDer<'static> {
+        crate::mtc::cert::build_standalone_cert_for_test(
+            1,
+            0,
+            &name_with_cn("Example MTC CA"),
+            &example_validity(),
+            &name_with_cn("example.test"),
+            spki_der,
+            0,
+            1,
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("certificate bytes")
+    }
+
+    /// The public key of an ML-DSA-65 key from a fixed seed, and its signature over `message`.
+    fn mldsa65_key_and_signature(message: &[u8]) -> (Vec<u8>, Vec<u8>) {
+        use ml_dsa::{Keypair, MlDsa65, SigningKey};
+        use signature::Signer;
+        let signing_key = SigningKey::<MlDsa65>::from_seed(&[0x42u8; 32].into());
+        let public_key = signing_key.verifying_key().encode().to_vec();
+        let signature = signing_key.sign(message).encode().to_vec();
+        (public_key, signature)
+    }
+
+    /// A `DigitallySignedStruct` with the code point of `scheme` and `signature`, as rustls
+    /// reads it from its TLS encoding.
+    fn signed_struct(scheme: SignatureScheme, signature: &[u8]) -> DigitallySignedStruct {
+        use rustls::internal::msgs::codec::Codec;
+        let mut encoded = u16::from(scheme).to_be_bytes().to_vec();
+        let length = u16::try_from(signature.len()).expect("signature length");
+        encoded.extend_from_slice(&length.to_be_bytes());
+        encoded.extend_from_slice(signature);
+        DigitallySignedStruct::read_bytes(&encoded).expect("DigitallySignedStruct")
+    }
+
+    /// Both verifiers that check a handshake signature: the one of the trust anchor fetch and
+    /// the one of the main fetch.
+    fn handshake_verifiers() -> [Box<dyn ServerCertVerifier>; 2] {
+        let algs = rustls_rustcrypto::provider().signature_verification_algorithms;
+        [
+            Box::new(BootstrapServerCertVerifier { algs }),
+            Box::new(MtcServerCertVerifier {
+                anchors: None,
+                expect_name: "example.test".into(),
+                inspect_only: true,
+                algs,
+                report: Arc::new(Mutex::new(CertReport::default())),
+            }),
+        ]
+    }
+
+    #[test]
+    fn mldsa65_handshake_signature_verifies_in_tls13_against_an_mldsa65_key() {
+        // rustls reads the code point `09 05` as the scheme the client compares with.
+        let decoded = {
+            use rustls::internal::msgs::codec::Codec;
+            DigitallySignedStruct::read_bytes(&[0x09, 0x05, 0x00, 0x00]).expect("code point 0x0905")
+        };
+        assert_eq!(decoded.scheme, SIG_SCHEME_MLDSA65);
+
+        let (public_key, signature) = mldsa65_key_and_signature(HANDSHAKE_MESSAGE);
+        let cert = mtc_with_spki(&spki_with(&ML_DSA_65_OID_DER, &public_key));
+        let dss = signed_struct(SIG_SCHEME_MLDSA65, &signature);
+        for verifier in handshake_verifiers() {
+            assert!(
+                verifier
+                    .verify_tls13_signature(HANDSHAKE_MESSAGE, &cert, &dss)
+                    .is_ok(),
+                "{verifier:?}"
+            );
+            let err = verifier
+                .verify_tls13_signature(b"other content", &cert, &dss)
+                .expect_err("a signature over other content");
+            assert_eq!(
+                err,
+                TlsError::General(format!(
+                    "TLS handshake signature verification failed for scheme {SIG_SCHEME_MLDSA65:?}"
+                )),
+                "{verifier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mldsa65_handshake_signature_against_a_key_that_is_not_mldsa65_is_rejected() {
+        // The ML-DSA-65 key and a valid signature by it, under the algorithm OID of Ed25519.
+        let (public_key, signature) = mldsa65_key_and_signature(HANDSHAKE_MESSAGE);
+        let cert = mtc_with_spki(&spki_with(&ED25519_OID_DER, &public_key));
+        let dss = signed_struct(SIG_SCHEME_MLDSA65, &signature);
+        for verifier in handshake_verifiers() {
+            let err = verifier
+                .verify_tls13_signature(HANDSHAKE_MESSAGE, &cert, &dss)
+                .expect_err("an SPKI algorithm other than ML-DSA-65");
+            assert_eq!(
+                err,
+                TlsError::General(
+                    "ML-DSA-65 handshake signature rejected: the certificate's SubjectPublicKeyInfo algorithm is 1.3.101.112, not ML-DSA-65 (2.16.840.1.101.3.4.3.18)"
+                        .into()
+                ),
+                "{verifier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mldsa65_handshake_signature_is_rejected_in_tls12() {
+        let (public_key, signature) = mldsa65_key_and_signature(HANDSHAKE_MESSAGE);
+        let cert = mtc_with_spki(&spki_with(&ML_DSA_65_OID_DER, &public_key));
+        let dss = signed_struct(SIG_SCHEME_MLDSA65, &signature);
+        for verifier in handshake_verifiers() {
+            let err = verifier
+                .verify_tls12_signature(HANDSHAKE_MESSAGE, &cert, &dss)
+                .expect_err("ML-DSA-65 in TLS 1.2");
+            assert_eq!(
+                err,
+                TlsError::General(
+                    "ML-DSA-65 handshake signature rejected in TLS 1.2: the scheme is accepted in TLS 1.3 only"
+                        .into()
+                ),
+                "{verifier:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rsa_pkcs1_handshake_signature_is_rejected_in_tls13() {
+        let cert = mtc_with_spki(&spki_with(&ED25519_OID_DER, &[0x01; 32]));
+        let dss = signed_struct(SignatureScheme::RSA_PKCS1_SHA256, &[0x01; 256]);
+        for verifier in handshake_verifiers() {
+            let err = verifier
+                .verify_tls13_signature(HANDSHAKE_MESSAGE, &cert, &dss)
+                .expect_err("RSA PKCS#1 in TLS 1.3");
+            assert_eq!(
+                err,
+                TlsError::PeerMisbehaved(
+                    rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme
+                ),
+                "{verifier:?}"
+            );
+            // In TLS 1.2 the scheme is allowed, and the check of the signature is what fails.
+            let err = verifier
+                .verify_tls12_signature(HANDSHAKE_MESSAGE, &cert, &dss)
+                .expect_err("an RSA PKCS#1 signature from an Ed25519 key");
+            assert!(matches!(err, TlsError::InvalidCertificate(_)), "{err:?}");
         }
     }
 
