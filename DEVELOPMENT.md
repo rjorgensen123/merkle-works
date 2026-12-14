@@ -38,8 +38,10 @@ android-test/         its own project: an Android test app with a Rust core
   SECURITY.md names, the CI workflows), `docs.rs` (the public surface against
   `docs/API.md`, both ways), `third_party.rs` (`THIRD_PARTY_LICENSES.md` against
   `Cargo.lock`). Behaviour tests join them as the modules land.
-- **`spec/`** says why the crate exists and what it must do; `docs/API.md` says what it
-  promises. A change that contradicts either is a deviation, not a choice.
+- **`spec/`** says why the crate exists and what it does; `docs/API.md` describes the public
+  surface. What the crate does is changed when that is wanted, and the change is documented:
+  a change that alters what either document says updates that document, and the CHANGELOG,
+  in the same change.
 
 ## Build forms
 

@@ -6,11 +6,12 @@ their task from the lead as a brief, and report back to the lead. Only the lead 
 ## Read first
 
 1. [`spec/`](spec/) — why the crate exists, what it is, and the frame it is built in:
-   `SPEC.md` and `THREAT-MODEL.md`. A choice that contradicts the spec is a deviation, not a choice.
+   `SPEC.md` and `THREAT-MODEL.md`. When a change departs from the spec, the spec is updated in
+   the same change.
 2. [`DEVELOPMENT.md`](DEVELOPMENT.md) — how the crate is built: the modules, the build forms,
    the test level and the gates.
-3. [`docs/API.md`](docs/API.md) — the contract with the outside world. You build against it and
-   do not change it unless the brief opens it for exactly that change.
+3. [`docs/API.md`](docs/API.md) — the description of the public surface. When the public
+   surface changes, this file is updated in the same change.
 4. [`CHANGELOG.md`](CHANGELOG.md) — entries go under `## [Unreleased]`, saying what changed and why.
 
 ## The brief is the order
@@ -32,8 +33,8 @@ done, delete **only that directory**. If you built with cargo, set `CARGO_TARGET
 
 - `git push`, or anything that rewrites history.
 - Publish, or change the version. The version lives in `Cargo.toml` and is the owner's.
-- Change `docs/API.md`, `spec/`, the CI workflows, `deny.toml` or `.cargo/`, unless the brief
-  opens exactly that file for exactly that change.
+- Change the CI workflows, `deny.toml` or `.cargo/`, unless the brief opens exactly that file
+  for exactly that change.
 - Copy, move or create key files or certificates, not even in tests.
 - Write status into the repository. Code, comments, docs, README, CHANGELOG and commit messages
   say what the code does and what changed and why — never "tested", "passing", "pending",
