@@ -33,20 +33,59 @@ const MAX_LOGGED_PEER_TEXT: usize = 200;
 /// Appended to peer-supplied text that was cut at [`MAX_LOGGED_PEER_TEXT`].
 const LOG_CUT_MARKER: &str = "...[cut]";
 
-/// Serve one file from the repository's public `test-pki/` directory (anchors + sample
-/// MTC — public by design, no private keys). Only plain file names are allowed.
-fn serve_test_pki(name: &str) -> Option<(&'static str, Vec<u8>)> {
-    let (ctype, file) = match name {
-        "anchors.txt" => ("text/plain", "anchors.txt"),
-        "cosigner-pub.der" => ("application/octet-stream", "cosigner-pub.der"),
-        "mtc.der" => ("application/octet-stream", "mtc.der"),
-        _ => return None,
-    };
-    if name.contains('/') || name.contains("..") {
-        return None;
+/// The public files of the demo PKI that the server publishes under `/test-pki/` for the
+/// clients to fetch: the two trust anchor files and the sample certificate. They are public
+/// by design and hold no private key. The server reads them once, before it listens, and
+/// answers every request for them from memory, so a running server always has them.
+struct PublishedFiles {
+    /// `anchors.txt`: the log ID, the cosigner ID and the quorum.
+    anchors_txt: Vec<u8>,
+    /// `cosigner-pub.der`: the CA cosigner's public key.
+    cosigner_pub_der: Vec<u8>,
+    /// `mtc.der`: the sample certificate, when the directory holds one.
+    sample_mtc_der: Option<Vec<u8>>,
+}
+
+impl PublishedFiles {
+    /// Read the files from `dir`. The two trust anchor files must exist and must not be
+    /// empty: the error names the file. The sample certificate is published when it is there.
+    fn load(dir: &str) -> Result<Self, String> {
+        let required = |file: &str| -> Result<Vec<u8>, String> {
+            let path = format!("{dir}/{file}");
+            let bytes = std::fs::read(&path).map_err(|e| {
+                format!("cannot read {path}, which the server publishes as /test-pki/{file}: {e}")
+            })?;
+            if bytes.is_empty() {
+                return Err(format!(
+                    "{path}, which the server publishes as /test-pki/{file}, is empty"
+                ));
+            }
+            Ok(bytes)
+        };
+        Ok(Self {
+            anchors_txt: required(mtc::ANCHORS_FILE)?,
+            cosigner_pub_der: required(mtc::COSIGNER_PUBLIC_KEY_FILE)?,
+            sample_mtc_der: std::fs::read(format!("{dir}/{}", mtc::SAMPLE_CERTIFICATE_FILE))
+                .ok()
+                .filter(|bytes| !bytes.is_empty()),
+        })
     }
-    let bytes = std::fs::read(format!("{}/{file}", crate::mtc::test_pki_dir())).ok()?;
-    Some((ctype, bytes))
+
+    /// The content type and the bytes published as `/test-pki/<name>`, or nothing when no
+    /// file is published under that name. Only these three plain names exist.
+    fn get(&self, name: &str) -> Option<(&'static str, &[u8])> {
+        match name {
+            mtc::ANCHORS_FILE => Some(("text/plain", &self.anchors_txt)),
+            mtc::COSIGNER_PUBLIC_KEY_FILE => {
+                Some(("application/octet-stream", &self.cosigner_pub_der))
+            }
+            mtc::SAMPLE_CERTIFICATE_FILE => self
+                .sample_mtc_der
+                .as_deref()
+                .map(|bytes| ("application/octet-stream", bytes)),
+            _ => None,
+        }
+    }
 }
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -56,6 +95,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // in test-pki/. The server holds no CA key and issues nothing itself.
     let pki = load_pki(&mtc::pki_file(), &config, &mtc::test_pki_dir())?;
     let acceptor = tls_acceptor(pki)?;
+    // The trust anchor files the clients fetch: read before the server listens, so the server
+    // does not start without them and has them for every request.
+    let published = Arc::new(PublishedFiles::load(&mtc::test_pki_dir())?);
     let listen_addr = SocketAddr::new(config.address, config.port);
     let listener = TcpListener::bind(listen_addr)
         .await
@@ -68,7 +110,19 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "serving https://{listen_addr}/{scope} with a standalone MTC (leaf key P-256, cosigner ML-DSA-65)"
     );
-    serve(listener, acceptor, MAX_CONNECTIONS, CONNECTION_TIME_LIMIT).await?;
+    println!(
+        "publishing the trust anchors for clients to fetch: /test-pki/{} and /test-pki/{}",
+        mtc::ANCHORS_FILE,
+        mtc::COSIGNER_PUBLIC_KEY_FILE
+    );
+    serve(
+        listener,
+        acceptor,
+        published,
+        MAX_CONNECTIONS,
+        CONNECTION_TIME_LIMIT,
+    )
+    .await?;
     Ok(())
 }
 
@@ -156,6 +210,7 @@ fn tls_acceptor(pki: mtc::DemoPki) -> Result<TlsAcceptor, rustls::Error> {
 async fn serve(
     listener: TcpListener,
     acceptor: TlsAcceptor,
+    published: Arc<PublishedFiles>,
     max_connections: usize,
     connection_time_limit: Duration,
 ) -> std::io::Result<()> {
@@ -189,9 +244,10 @@ async fn serve(
             }
         };
         let acceptor = acceptor.clone();
+        let published = Arc::clone(&published);
         tokio::spawn(async move {
             let _place = place;
-            let connection = handle_connection(acceptor, stream, addr);
+            let connection = handle_connection(acceptor, published, stream, addr);
             if tokio::time::timeout(connection_time_limit, connection)
                 .await
                 .is_err()
@@ -205,7 +261,12 @@ async fn serve(
 }
 
 /// Serve one connection: TLS handshake, read the request headers, send the response.
-async fn handle_connection(acceptor: TlsAcceptor, stream: TcpStream, addr: SocketAddr) {
+async fn handle_connection(
+    acceptor: TlsAcceptor,
+    published: Arc<PublishedFiles>,
+    stream: TcpStream,
+    addr: SocketAddr,
+) {
     let mut tls = match acceptor.accept(stream).await {
         Ok(t) => t,
         Err(e) => {
@@ -260,13 +321,12 @@ async fn handle_connection(acceptor: TlsAcceptor, stream: TcpStream, addr: Socke
         .and_then(|l| l.split_whitespace().nth(1))
         .unwrap_or("/")
         .to_string();
-    // The public files of test-pki/ are served: GET /test-pki/anchors.txt,
-    // /test-pki/cosigner-pub.der, /test-pki/mtc.der. The test clients in this repository do
-    // not fetch them; they are configured with the trust anchors.
+    // The published trust anchor files, which the clients fetch: GET /test-pki/anchors.txt
+    // and /test-pki/cosigner-pub.der; and the sample certificate, /test-pki/mtc.der.
     let (status, ctype, body): (&str, &str, Vec<u8>) =
         if let Some(name) = path.strip_prefix("/test-pki/") {
-            match serve_test_pki(name) {
-                Some((ctype, bytes)) => ("200 OK", ctype, bytes),
+            match published.get(name) {
+                Some((ctype, bytes)) => ("200 OK", ctype, bytes.to_vec()),
                 None => ("404 Not Found", "text/plain", b"no such file\n".to_vec()),
             }
         } else {
@@ -316,10 +376,11 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        LOG_CUT_MARKER, MAX_LOGGED_PEER_TEXT, check_certificate_issuer, check_certificate_name,
-        escape_for_log, load_pki, serve, serve_test_pki, tls_acceptor,
+        LOG_CUT_MARKER, MAX_LOGGED_PEER_TEXT, PublishedFiles, check_certificate_issuer,
+        check_certificate_name, escape_for_log, load_pki, serve, tls_acceptor,
     };
     use crate::mtc;
+    use std::sync::Arc;
 
     /// The trust anchor directory the tests name; nothing is read from it.
     const ANCHORS_DIR: &str = "example/test-pki";
@@ -334,14 +395,78 @@ mod tests {
         }
     }
 
+    /// Published files for the tests, built in memory.
+    fn test_published(sample: bool) -> PublishedFiles {
+        PublishedFiles {
+            anchors_txt: b"log_id = 81fd59640001\n".to_vec(),
+            cosigner_pub_der: vec![0x30, 0x00],
+            sample_mtc_der: sample.then(|| vec![0x30, 0x03, 0x02, 0x01, 0x00]),
+        }
+    }
+
     #[test]
-    fn test_pki_routes_serve_public_files_only() {
-        assert!(serve_test_pki("anchors.txt").is_some());
-        assert!(serve_test_pki("cosigner-pub.der").is_some());
-        assert!(serve_test_pki("mtc.der").is_some());
-        assert!(serve_test_pki("../demo-pki.bin").is_none());
-        assert!(serve_test_pki("../../Cargo.toml").is_none());
-        assert!(serve_test_pki("missing").is_none());
+    fn the_two_trust_anchor_files_are_published_and_nothing_else_is() {
+        let published = test_published(true);
+        assert_eq!(
+            published.get("anchors.txt"),
+            Some(("text/plain", &b"log_id = 81fd59640001\n"[..]))
+        );
+        assert_eq!(
+            published.get("cosigner-pub.der"),
+            Some(("application/octet-stream", &[0x30, 0x00][..]))
+        );
+        assert!(published.get("mtc.der").is_some());
+        assert!(published.get("../demo-pki.bin").is_none());
+        assert!(published.get("../../Cargo.toml").is_none());
+        assert!(published.get("missing").is_none());
+        // Without a sample certificate the two trust anchor files are still published.
+        let published = test_published(false);
+        assert!(published.get("anchors.txt").is_some());
+        assert!(published.get("cosigner-pub.der").is_some());
+        assert!(published.get("mtc.der").is_none());
+    }
+
+    #[test]
+    fn the_server_does_not_start_without_a_trust_anchor_file_to_publish() {
+        let dir = mtc::scratch_dir("published-files");
+        let dir_text = dir.to_str().unwrap();
+        let anchors = dir.join("anchors.txt");
+        let key = dir.join("cosigner-pub.der");
+
+        // Neither file: the error names the first one and the path it is published under.
+        let Err(err) = PublishedFiles::load(dir_text) else {
+            panic!("a directory without the files must be an error");
+        };
+        assert!(err.contains("anchors.txt"), "got: {err}");
+        assert!(err.contains("/test-pki/anchors.txt"), "got: {err}");
+
+        // The first file alone: the error names the second.
+        std::fs::write(&anchors, b"log_id = 81fd59640001\n").unwrap();
+        let Err(err) = PublishedFiles::load(dir_text) else {
+            panic!("a directory without cosigner-pub.der must be an error");
+        };
+        assert!(err.contains("/test-pki/cosigner-pub.der"), "got: {err}");
+
+        // An empty file is refused too.
+        std::fs::write(&key, b"").unwrap();
+        let Err(err) = PublishedFiles::load(dir_text) else {
+            panic!("an empty cosigner-pub.der must be an error");
+        };
+        assert!(err.contains("is empty"), "got: {err}");
+
+        // Both files with content: loaded, and published as they are, without a sample.
+        std::fs::write(&key, [0x30, 0x00]).unwrap();
+        let published = PublishedFiles::load(dir_text).expect("both files are there");
+        assert_eq!(
+            published.get("anchors.txt").map(|(_, bytes)| bytes),
+            Some(&b"log_id = 81fd59640001\n"[..])
+        );
+        assert_eq!(
+            published.get("cosigner-pub.der").map(|(_, bytes)| bytes),
+            Some(&[0x30, 0x00][..])
+        );
+        assert!(published.get("mtc.der").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -352,7 +477,13 @@ mod tests {
         let acceptor =
             tls_acceptor(mtc::issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI"))
                 .unwrap();
-        let server = tokio::spawn(serve(listener, acceptor, 4, limit));
+        let server = tokio::spawn(serve(
+            listener,
+            acceptor,
+            Arc::new(test_published(true)),
+            4,
+            limit,
+        ));
 
         let started = Instant::now();
         let mut client = TcpStream::connect(addr).await.unwrap();
@@ -376,7 +507,13 @@ mod tests {
         let acceptor =
             tls_acceptor(mtc::issue_with_new_ca("mtc.test", 24).expect("issue the demo PKI"))
                 .unwrap();
-        let server = tokio::spawn(serve(listener, acceptor, 1, Duration::from_secs(60)));
+        let server = tokio::spawn(serve(
+            listener,
+            acceptor,
+            Arc::new(test_published(true)),
+            1,
+            Duration::from_secs(60),
+        ));
 
         // The first connection takes the only place and holds it by sending nothing.
         let first = TcpStream::connect(addr).await.unwrap();

@@ -30,7 +30,7 @@ it in to handle MTC. The crate itself is not a TLS stack and not an HTTP server,
 
 ## Status
 
-**0.2.0-rc1 is the current release candidate, not a production release.** This is experimental code — the API and the wire format follow a draft that is still moving.
+**0.2.1-rc1 is the current release candidate, not a production release.** This is experimental code — the API and the wire format follow a draft that is still moving.
 
 The draft is pinned to revision -09 (see [`spec/`](spec/)); the crate follows one revision at a
 time. The demo server and the three clients are test tools for trying the crate out, not
@@ -101,11 +101,14 @@ SNI / Host override, and fetch.
 
 Each client checks the Merkle Tree Certificate (the inclusion proof and the cosignatures), that
 the certificate is for the name you gave, and that it is within its validity time, and then
-fetches one page. The clients carry the demo trust anchors, built into them from `test-pki/`,
-and `./demo-server.sh` issues from the demo CA whose anchors those are, so clients built from
-the same checkout as the server, after the script's first run, verify the server. The Android
-app is built from its own copy, `android-test/test-pki/`: when `test-pki/` has changed, copy
-its files there before building the app.
+fetches one page.
+
+The server publishes its public trust anchors, `/test-pki/anchors.txt` and
+`/test-pki/cosigner-pub.der`, for the clients to fetch. The flow between the server and the
+clients is specified in [`spec/SPEC.md`](spec/SPEC.md), section 6.1: a client first verifies
+with the two files it fetches from the server; if that fails it verifies the certificate as an
+ordinary MTC with the trust anchors it has itself; if that fails it treats the certificate as
+X.509.
 
 ### Or build the binaries once and run them directly
 
@@ -151,7 +154,7 @@ public trust anchors next to it. [`DEVELOPMENT.md`](DEVELOPMENT.md) lists every 
 
 ```toml
 [dependencies]
-mtc-works = "0.2.0-rc1"   # the library is imported as `merkle_works`
+mtc-works = "0.2.1-rc1"   # the library is imported as `merkle_works`
 ```
 
 ```rust

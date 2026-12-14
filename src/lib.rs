@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! merkle-works — the Rust building block for Merkle Tree Certificates (MTC).
 //!
-//! **0.2.0-rc1 is the current release candidate, not a production release.** This is experimental code: the API and the wire format follow a draft that is still moving.
+//! **0.2.1-rc1 is the current release candidate, not a production release.** This is experimental code: the API and the wire format follow a draft that is still moving.
 //!
 //! The crate implements `draft-ietf-plants-merkle-tree-certs-09` (pinned in `spec/` and
 //! stated in the crate root's `DRAFT` constant): the Merkle tree over a CA's issuance-log

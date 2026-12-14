@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The public test PKI in `test-pki/`: the shipped sample MTC must verify against the
-//! shipped trust anchors. These are the files the test clients are built with.
+//! shipped trust anchors. This is the data the demo server publishes and a client fetches.
 
 use std::fs;
 

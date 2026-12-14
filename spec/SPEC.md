@@ -136,3 +136,28 @@ Rules that bind any implementation:
   in this repository, each its own crate or project: `test-httpserver/`, `linux-client/`,
   `windows-client/` and `android-test/`. The built-in client in `tests/` exists because
   today only Chrome speaks MTC.
+
+### 6.1 The flow between the demo server and the test clients
+
+This flow is the owner's design. It is the architecture of the demonstration, and it is not
+changed by a code fix, by a review finding or by a reading of the draft: only the owner
+changes it. Code is corrected to follow it.
+
+**The server publishes two files**, its public trust anchors:
+
+- `/test-pki/anchors.txt`: the log ID, the cosigner ID and the quorum;
+- `/test-pki/cosigner-pub.der`: the cosigner's public key.
+
+The two files are there whenever a client asks for them. The server reads them before it
+listens, does not start without them, and answers every request for them.
+
+**A test client has three modes and tries them in this order:**
+
+1. It fetches the two published files from the server and verifies the server's certificate
+   as an MTC with them.
+2. If that fails, it verifies the certificate as an ordinary MTC, with the trust anchors the
+   client has itself.
+3. If that fails, it takes the certificate to be an X.509 certificate and verifies it as one.
+
+The three test clients, `linux-client/`, `windows-client/` and `android-test/`, follow this
+flow, and `test-httpserver/` is the server in it.

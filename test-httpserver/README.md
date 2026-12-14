@@ -150,8 +150,10 @@ cargo run --release -- client   # terminal 2
 All file paths (`server.conf`, `demo-pki.bin`, `ca/`, `../test-pki/`) are anchored to this
 crate's directory, so both forms can be run from any working directory.
 
-The server also publishes the public trust anchors. The test clients do not fetch them: they
-verify against the anchors they were built with, or against a copy given with `--anchors-dir`.
+The server also publishes the public trust anchors, so clients (Android, Windows, Linux) can
+fetch them and need no local copy. It reads the two trust anchor files before it listens and
+does not start without them, so they are there whenever a client asks. The flow between the
+server and the clients is specified in `spec/SPEC.md`, section 6.1.
 
 ```
 GET /test-pki/anchors.txt        # log ID, cosigner ID, quorum

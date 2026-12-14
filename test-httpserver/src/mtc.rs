@@ -55,11 +55,14 @@ pub const CA_LOG_FILE: &str = "log-1.bin";
 
 /// The public file with the log ID, the cosigner ID and the quorum, written by
 /// [`write_public`] and read by [`load_public_anchors`].
-const ANCHORS_FILE: &str = "anchors.txt";
+pub(crate) const ANCHORS_FILE: &str = "anchors.txt";
 
 /// The public file with the CA cosigner's public key as a SubjectPublicKeyInfo, written by
 /// [`write_public`] and read by [`load_public_anchors`].
-const COSIGNER_PUBLIC_KEY_FILE: &str = "cosigner-pub.der";
+pub(crate) const COSIGNER_PUBLIC_KEY_FILE: &str = "cosigner-pub.der";
+
+/// The file in the public directory that holds the sample certificate: the one issued last.
+pub(crate) const SAMPLE_CERTIFICATE_FILE: &str = "mtc.der";
 
 /// Absolute path of the demo PKI file, anchored to this crate's directory (not the CWD),
 /// so `cargo run --manifest-path test-httpserver/Cargo.toml -- server` works from anywhere.
@@ -871,7 +874,10 @@ fn cosigner_key_from_spki(spki: &[u8]) -> Result<Vec<u8>, String> {
 /// [`write_public_file`], so a reader never sees an empty or partial file.
 pub fn write_public(pki: &DemoPki, dir: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    write_public_file(&format!("{dir}/mtc.der"), pki.mtc_cert.as_ref())?;
+    write_public_file(
+        &format!("{dir}/{SAMPLE_CERTIFICATE_FILE}"),
+        pki.mtc_cert.as_ref(),
+    )?;
     write_public_file(
         &format!("{dir}/{COSIGNER_PUBLIC_KEY_FILE}"),
         &cosigner_spki(&pki.anchors.cosigners[0].public_key),

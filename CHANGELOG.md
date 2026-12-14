@@ -7,6 +7,8 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.2.1-rc1] — 2026-12-14
+
 ### Changed
 
 - The crate's keywords on crates.io are `mtc`, `merkle`, `certificate`, `x509` and
@@ -19,6 +21,19 @@ semantic versioning.
   it prints uses the same toolchain. Before, the script always ran the default `cargo`, so
   on a machine whose default was older the build stopped unless the toolchain was chosen
   by hand.
+- `test-httpserver`: the two trust anchor files the server publishes for the clients,
+  `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der`, are there whenever they are
+  asked for. The server reads them, and the sample certificate `/test-pki/mtc.der` when
+  there is one, before it listens, does not start when one of the two is missing or empty
+  (the error names the file), prints at start that it publishes them, and answers every
+  request for them from memory. Before, each request read the file from disk, and a file
+  that could not be read then was answered with 404.
+- `spec/SPEC.md` has a section 6.1 on the flow between the demo server and the test
+  clients, which is the owner's design: the server publishes the two trust anchor files,
+  and a client first verifies with the files it fetches from the server, then, if that
+  fails, verifies the certificate as an ordinary MTC with the trust anchors it has itself,
+  and then, if that fails, treats the certificate as X.509. `README.md` and
+  `test-httpserver/README.md` describe the published files as files the clients fetch.
 
 ## [0.2.0-rc1] — 2026-12-14
 

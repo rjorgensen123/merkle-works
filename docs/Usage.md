@@ -18,7 +18,7 @@ logs nothing. The rhythm is yours.
 
 ```toml
 [dependencies]
-mtc-works = "0.2.0-rc1"   # the library is imported as `merkle_works`
+mtc-works = "0.2.1-rc1"   # the library is imported as `merkle_works`
 ```
 
 The crate version is available to the application:

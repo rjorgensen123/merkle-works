@@ -349,13 +349,13 @@ pub enum MtcError {
 
 Applies from version 0.1.0-rc1.
 
-0.2.0-rc1 has no cargo features.
+0.2.1-rc1 has no cargo features.
 
 ## Logging
 
 Applies from version 0.1.0-rc1.
 
-0.2.0-rc1 emits no log events.
+0.2.1-rc1 emits no log events.
 
 | Event | When | Fields |
 |---|---|---|
