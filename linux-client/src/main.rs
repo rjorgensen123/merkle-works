@@ -84,6 +84,7 @@ fn print_usage() {
          \x20 mtc-linux-client mtc   <host[:port][/path]>     [options]\n\
          \x20 mtc-linux-client x509  <host[:port][/path]>     [options]\n\
          \n\
+         The host may also be given as a URL: https://host[:port][/path].\n\
          With the host alone (default port 443), the client follows the flow of\n\
          spec/SPEC.md section 6.1:\n\
          \x20 1. It fetches the two files the server publishes (see TRUST ANCHORS) and\n\
@@ -188,10 +189,16 @@ fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<Args, String> {
     Ok(args)
 }
 
+/// The host, port and path of a target given as `host[:port][/path]` or as a URL with
+/// `https://` or `http://` before it, as windows-client takes it.
 fn parse_target(raw: &str, default_port: u16) -> Result<(String, u16, String), String> {
-    let (hp, path) = match raw.split_once('/') {
+    let stripped = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    let (hp, path) = match stripped.split_once('/') {
         Some((h, p)) => (h, format!("/{p}")),
-        None => (raw, "/".to_string()),
+        None => (stripped, "/".to_string()),
     };
     let (host, port) = match hp.split_once(':') {
         Some((h, p)) => (
@@ -1322,6 +1329,27 @@ mod tests {
 
     fn parse(argv: &[&str]) -> Result<Args, String> {
         parse_args(argv.iter().map(|a| a.to_string()))
+    }
+
+    #[test]
+    fn target_may_be_a_url() {
+        let host_port_path = ("www.example.test".to_string(), 18443, "/".to_string());
+        assert_eq!(
+            parse_target("https://www.example.test:18443", 443).unwrap(),
+            host_port_path
+        );
+        assert_eq!(
+            parse_target("www.example.test:18443", 443).unwrap(),
+            host_port_path
+        );
+        assert_eq!(
+            parse_target("https://www.example.test/a/b", 443).unwrap(),
+            ("www.example.test".to_string(), 443, "/a/b".to_string())
+        );
+        assert_eq!(
+            parse_target("http://www.example.test", 443).unwrap(),
+            ("www.example.test".to_string(), 443, "/".to_string())
+        );
     }
 
     #[test]

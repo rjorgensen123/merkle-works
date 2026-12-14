@@ -8,6 +8,8 @@ independently of the root crate.
 
 ### Changed
 
+- The host may be given as a URL, `https://host[:port][/path]`, as `windows-client` takes
+  it. Before, a URL was refused with `bad port`.
 - The client is run with the host alone, `mtc-linux-client <host[:port][/path]> [options]`,
   and then does what the `mtc` mode does, in the order of `spec/SPEC.md` section 6.1: it
   verifies an MTC with the trust anchors fetched from the server's `/test-pki/`, with its
