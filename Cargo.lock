@@ -707,7 +707,7 @@ dependencies = [
 
 [[package]]
 name = "mtc-works"
-version = "0.2.1-rc1"
+version = "0.2.1-rc2"
 dependencies = [
  "krypto",
  "nettls",
