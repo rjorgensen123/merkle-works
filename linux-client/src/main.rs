@@ -3,16 +3,18 @@
 //! mtc-works crate itself (same logic as the windows-client, but links the real crate).
 //!
 //! Three modes:
-//! - `demo`  — our own files: the demo trust anchors built into the binary from the
-//!   repository's `test-pki/` at build time, or those in `--anchors-dir`; then a verified
-//!   TLS connection checking the standalone MTC (revoked serial ranges, issuer is the CA ID,
-//!   inclusion proof, the CA cosigner's signature and the cosigner quorum), the subject CN
-//!   against the SNI name, and the validity window.
+//! - `demo`  — our own files: the demo trust anchors from `--anchors-dir`, otherwise
+//!   fetched over TLS from the origin's allowlisted `/test-pki/` paths, and when a fetch
+//!   fails, those built into the binary from the repository's `test-pki/` at build time
+//!   (the flow of `spec/SPEC.md` section 6.1); then a verified TLS connection checking the
+//!   standalone MTC (revoked serial ranges, issuer is the CA ID, inclusion proof, the CA
+//!   cosigner's signature and the cosigner quorum), the subject CN against the SNI name, and
+//!   the validity window.
 //! - `mtc`   — any host on the internet: reads the presented certificate; if it is an
 //!   MTC (id-alg-mtcProof) it parses and shows the proof and verifies the MTC with the crate,
-//!   as above, against the same trust anchors; if not, verifies it as X.509 against the
-//!   system root store as `x509` does (chain, server name, validity time), and shows the
-//!   X.509 view.
+//!   as above, against trust anchors found the same way; if not, verifies it as X.509
+//!   against the system root store as `x509` does (chain, server name, validity time), and
+//!   shows the X.509 view.
 //! - `x509`  — plain certificate: HTTPS GET verified against the system root store,
 //!   printing the certificate chain.
 
@@ -40,6 +42,9 @@ const EMBEDDED_ANCHORS_TXT: &str = include_str!("../../test-pki/anchors.txt");
 const EMBEDDED_COSIGNER_PUB_DER: &[u8] = include_bytes!("../../test-pki/cosigner-pub.der");
 #[cfg(test)]
 const EMBEDDED_MTC_DER: &[u8] = include_bytes!("../../test-pki/mtc.der");
+const BOOTSTRAP_ANCHORS_PATH: &str = "/test-pki/anchors.txt";
+const BOOTSTRAP_COSIGNER_PUB_PATH: &str = "/test-pki/cosigner-pub.der";
+const MAX_BODY_BYTES: usize = 64 * 1024;
 const MLDSA65_PUBKEY_LEN: usize = 1952;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,11 +87,14 @@ fn print_usage() {
          \x20 x509   plain certificate: HTTPS GET verified against the system roots,\n\
          \x20        prints the certificate chain.\n\
          \n\
-         TRUST ANCHORS (demo, mtc):\n\
-         \x20 configured, never fetched from the server: built into this binary from the\n\
-         \x20 test-pki/ of the checkout it was built in, so a client built from the same\n\
-         \x20 checkout as the demo server, after the server's first issue, verifies that\n\
-         \x20 server; or a copy of the server's test-pki/ given with --anchors-dir DIR.\n\
+         TRUST ANCHORS (demo, mtc; the flow is in spec/SPEC.md section 6.1):\n\
+         \x20 a copy of the server's test-pki/ given with --anchors-dir DIR; otherwise\n\
+         \x20 /test-pki/anchors.txt and /test-pki/cosigner-pub.der fetched from the\n\
+         \x20 server, over TLS whose peer certificate is not verified for this fetch;\n\
+         \x20 fetched files that do not make valid trust anchors stop the run. When a\n\
+         \x20 fetch fails: the anchors built into this binary from the test-pki/ of the\n\
+         \x20 checkout it was built in, so a client built from the same checkout as the\n\
+         \x20 demo server, after the server's first issue, verifies that server.\n\
          \n\
          OPTIONS:\n\
          \x20 --sni NAME                SNI / Host header override\n\
@@ -431,6 +439,10 @@ fn load_embedded_anchors() -> Result<TrustAnchors, String> {
     build_anchors(EMBEDDED_ANCHORS_TXT, EMBEDDED_COSIGNER_PUB_DER)
 }
 
+fn is_allowed_bootstrap_path(path: &str) -> bool {
+    path == BOOTSTRAP_ANCHORS_PATH || path == BOOTSTRAP_COSIGNER_PUB_PATH
+}
+
 // ── HTTP over TLS ────────────────────────────────────────────────────────────
 
 /// Time left from `now` until `deadline`; `None` once the deadline has been reached.
@@ -676,6 +688,47 @@ fn http_get(
 
 // ── Certificate verifiers ────────────────────────────────────────────────────
 
+/// Accepts any certificate; used only to bootstrap-fetch the public anchor files.
+#[derive(Debug)]
+struct NoVerify {
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for NoVerify {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
 #[derive(Debug, Default)]
 struct Report {
     leaf: Option<Vec<u8>>,
@@ -879,12 +932,71 @@ fn mtc_client_config(verifier: Arc<MtcVerifier>) -> Result<ClientConfig, String>
         .with_no_client_auth())
 }
 
-/// Resolve anchors for demo/mtc: --anchors-dir, else the copy of test-pki/ built into the
-/// binary. Returns (anchors, human-readable source).
-fn resolve_anchors(args: &Args) -> Result<(TrustAnchors, String), String> {
+fn bootstrap_get(
+    addr: &str,
+    server_name: ServerName<'static>,
+    host_header: &str,
+    path: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    if !is_allowed_bootstrap_path(path) {
+        return Err(format!("path not in the bootstrap allowlist: {path}"));
+    }
+    let algs = provider().signature_verification_algorithms;
+    let config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS config: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoVerify { algs }))
+        .with_no_client_auth();
+    let mut tls = tls_connect(addr, server_name, timeout, Arc::new(config))?;
+    eprintln!("bootstrap: fetching {path} (TLS peer certificate NOT verified — public file)");
+    let (code, body) = http_get(&mut tls, host_header, path, MAX_BODY_BYTES)?;
+    if code != 200 {
+        return Err(format!("bootstrap GET {path}: HTTP {code}"));
+    }
+    Ok(body)
+}
+
+/// Resolve anchors for demo/mtc: --anchors-dir, else bootstrap from the origin, else
+/// the embedded test-pki copy. Returns (anchors, human-readable source).
+fn resolve_anchors(
+    args: &Args,
+    addr: &str,
+    server_name: ServerName<'static>,
+    host_header: &str,
+    timeout: Duration,
+    allow_bootstrap: bool,
+) -> Result<(TrustAnchors, String), String> {
     if let Some(dir) = &args.anchors_dir {
         let a = load_anchors_from_dir(dir)?;
         return Ok((a, format!("--anchors-dir {}", dir.display())));
+    }
+    if allow_bootstrap {
+        let txt = bootstrap_get(
+            addr,
+            server_name.clone(),
+            host_header,
+            BOOTSTRAP_ANCHORS_PATH,
+            timeout,
+        );
+        let der = bootstrap_get(
+            addr,
+            server_name.clone(),
+            host_header,
+            BOOTSTRAP_COSIGNER_PUB_PATH,
+            timeout,
+        );
+        if let (Ok(txt), Ok(der)) = (txt, der) {
+            let a = build_anchors(
+                std::str::from_utf8(&txt).map_err(|_| "anchors.txt not UTF-8")?,
+                &der,
+            )?;
+            return Ok((
+                a,
+                format!("bootstrapped from https://{host_header}/test-pki/"),
+            ));
+        }
     }
     let a = load_embedded_anchors()?;
     Ok((a, "embedded test-pki/ copy".to_string()))
@@ -990,7 +1102,7 @@ fn print_body_preview(code: u16, body: &[u8]) {
     );
 }
 
-fn run_mtc_like(args: &Args, require_mtc: bool) -> Result<(), String> {
+fn run_mtc_like(args: &Args, require_mtc: bool, allow_bootstrap: bool) -> Result<(), String> {
     let default_port = if args.mode == Mode::Demo { 18443 } else { 443 };
     let (host, port, default_path) = parse_target(args.target.as_deref().unwrap(), default_port)?;
     let path = args.path.clone().unwrap_or(default_path);
@@ -1005,7 +1117,14 @@ fn run_mtc_like(args: &Args, require_mtc: bool) -> Result<(), String> {
     let timeout = Duration::from_secs(args.timeout_secs);
 
     println!("Connecting to {addr} (SNI={sni}, path={path}) ...");
-    let (anchors, anchors_desc) = resolve_anchors(args)?;
+    let (anchors, anchors_desc) = resolve_anchors(
+        args,
+        &addr,
+        server_name.clone(),
+        &host_header,
+        timeout,
+        allow_bootstrap,
+    )?;
     println!("Trust anchors       : {anchors_desc}");
 
     let algs = provider().signature_verification_algorithms;
@@ -1113,8 +1232,8 @@ fn main() {
         }
     };
     let result = match args.mode {
-        Mode::Demo => run_mtc_like(&args, true),
-        Mode::Mtc => run_mtc_like(&args, false),
+        Mode::Demo => run_mtc_like(&args, true, true),
+        Mode::Mtc => run_mtc_like(&args, false, true),
         Mode::X509 => run_x509(&args),
     };
     if let Err(e) = result {
@@ -1203,9 +1322,30 @@ mod tests {
         }
     }
 
+    /// `resolve_anchors` as `demo` and `mtc` call it, with the fetch from the server allowed,
+    /// for a server at `addr` named `127.0.0.1`.
+    fn resolve_anchors_at(args: &Args, addr: &str) -> Result<(TrustAnchors, String), String> {
+        resolve_anchors(
+            args,
+            addr,
+            server_name_of("127.0.0.1").unwrap(),
+            addr,
+            Duration::from_secs(15),
+            true,
+        )
+    }
+
+    /// A loopback address where nothing listens, so a connection to it is refused.
+    fn refused_addr() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().to_string()
+    }
+
     #[test]
     fn anchors_are_the_built_in_ones_without_anchors_dir() {
-        let (anchors, source) = resolve_anchors(&demo_args(None)).unwrap();
+        // Nothing listens at the server's address, so the fetch from the server fails and
+        // the built-in anchors are used.
+        let (anchors, source) = resolve_anchors_at(&demo_args(None), &refused_addr()).unwrap();
         assert_eq!(source, "embedded test-pki/ copy");
         let (log_id, cosigner_id, quorum) = parse_anchors_txt(EMBEDDED_ANCHORS_TXT).unwrap();
         // The CA ID is the log ID without its last two arcs, `0` and the log number 1.
@@ -1227,9 +1367,18 @@ mod tests {
         // A directory without anchors.txt: the error names the file in that directory, so
         // the anchors are read from it, and the built-in ones are not used in its place.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let err = resolve_anchors(&demo_args(Some(dir.clone()))).unwrap_err();
+        let err = resolve_anchors_at(&demo_args(Some(dir.clone())), &refused_addr()).unwrap_err();
         let expected = format!("{}: ", dir.join("anchors.txt").display());
         assert!(err.starts_with(&expected), "{err}");
+    }
+
+    #[test]
+    fn bootstrap_allowlist_permits_only_the_two_files() {
+        assert!(is_allowed_bootstrap_path("/test-pki/anchors.txt"));
+        assert!(is_allowed_bootstrap_path("/test-pki/cosigner-pub.der"));
+        assert!(!is_allowed_bootstrap_path("/test-pki/mtc.der"));
+        assert!(!is_allowed_bootstrap_path("/"));
+        assert!(!is_allowed_bootstrap_path("/test-pki/../../demo-pki.bin"));
     }
 
     #[test]

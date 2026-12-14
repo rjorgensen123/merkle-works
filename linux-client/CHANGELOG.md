@@ -8,15 +8,17 @@ independently of the root crate.
 
 ### Changed
 
-- The client no longer fetches trust anchors from the server it verifies. `demo` and `mtc`
-  use the anchors in `--anchors-dir`, otherwise those built into the binary from the
-  `test-pki/` of the checkout it was built in, and the `Trust anchors` line names which. A
-  relying party is configured with its trust anchors (draft-ietf-plants-merkle-tree-certs-09
-  §7.1); anchors fetched from the server being verified let that server choose what its own
-  certificate is checked against. Before, without `--anchors-dir`, both modes fetched
-  `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` from the server over a TLS
-  connection whose certificate was not verified, used them when both fetches succeeded,
-  and used the built-in anchors otherwise.
+- The fetch of the trust anchors from the server had been removed, and is restored as it
+  was before: without `--anchors-dir`, `demo` and `mtc` fetch `/test-pki/anchors.txt` and
+  `/test-pki/cosigner-pub.der` from the server, the only two paths the fetch allows, over a
+  TLS connection whose certificate is not verified, and verify the server's certificate
+  against the anchors built from them. When a fetch fails, they use the anchors built into
+  the binary from the `test-pki/` of the checkout it was built in; fetched files that do not
+  make valid trust anchors stop the run with an error. With `--anchors-dir`, its anchors
+  are used and nothing is fetched. The `Trust anchors` line names the source, for fetched
+  anchors `bootstrapped from https://<host>/test-pki/`. The fetch is restored because it is
+  the first step of the flow between the demo server and the test clients in
+  `spec/SPEC.md` section 6.1.
 - `--timeout` is a time limit for each request as a whole (TCP connect, TLS handshake,
   sending the request and reading the response) instead of a timeout per socket connect,
   read and write, so a server that sends one byte just before each timeout can no longer

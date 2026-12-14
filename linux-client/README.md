@@ -44,23 +44,32 @@ request as a whole, from the TCP connect until the response has been read; defau
 
 ## Trust anchor files
 
-The trust anchors of `demo` and `mtc` are configuration
-(draft-ietf-plants-merkle-tree-certs-09 §7.1): the client does not fetch them from the
-server it verifies. They are either
+`demo` and `mtc` take their trust anchors, `anchors.txt` and `cosigner-pub.der`, from the
+first of these that applies. The flow between the demo server and the test clients is in
+[`spec/SPEC.md`](../spec/SPEC.md), section 6.1.
 
-- **built into the binary** (the default): `anchors.txt` and `cosigner-pub.der` from the
+- **Given with `--anchors-dir DIR`**: a copy of the server's `test-pki/` directory. Nothing
+  is fetched from the server.
+- **Fetched from the server**: `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der`, the
+  two files the demo server publishes. The fetch is restricted to those two paths and never
+  verifies the peer certificate (it only carries public files); the actual connection is
+  verified. When both files are fetched, the anchors are built from them, and files that do
+  not make valid trust anchors stop the run with an error.
+- **Built into the binary**, when a fetch fails: `anchors.txt` and `cosigner-pub.der` from the
   `test-pki/` of the checkout the client was built in. The demo server's first `issue` in a
   checkout creates the demo CA and writes its anchors there, and every later certificate
   comes from the same CA, so a client built from the same checkout as the server, after
   that first `issue`, verifies that server, also when the binary is copied to another
-  machine; or
-- **given with `--anchors-dir DIR`**: a copy of the server's `test-pki/` directory, used in
-  place of the built-in anchors.
+  machine.
+
+The `Trust anchors` line of the output names which: `--anchors-dir DIR`,
+`bootstrapped from https://<host>/test-pki/` (the SNI name, with the port when it is not
+443) or `embedded test-pki/ copy`.
 
 `anchors.txt` holds log_id, cosigner_id and quorum; `cosigner-pub.der` is the SPKI wrapping
 the raw 1952-byte ML-DSA-65 public key. The cosigner must be the CA cosigner, whose ID is the
-CA ID: the log ID without its last two arcs. Anchors with another cosigner are refused with
-an error that says so.
+CA ID: the log ID without its last two arcs. Anchors with another cosigner, fetched or not,
+are refused with an error that says so.
 
 ## Build and test
 
