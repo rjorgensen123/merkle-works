@@ -67,10 +67,13 @@ semantic versioning.
   the certificate and the public files are written, so two runs cannot append the same
   index, and it flushes the new entry to disk before it writes the certificate. A new CA is
   built complete in `test-httpserver/.ca.tmp` and renamed to `ca/`, so a creation that stops
-  halfway leaves no `ca/`; a `.ca.tmp` that exists already is an error that names it.
-  Before it listens, the server verifies its certificate against the trust anchors in
-  `test-pki/`, and stops with an error that names `demo-pki.bin` when the certificate is not
-  issued by that CA.
+  halfway leaves no `ca/`; a `.ca.tmp` that exists already is an error that names it. On
+  unix, the directory that holds `ca/` is flushed to disk after the rename, so the new CA is
+  on disk before its first certificate is written. `issue` writes each file in `test-pki/`
+  to a temporary file in that directory and renames it over the file, so a reader never sees
+  an empty or partial file. Before it listens, the server verifies its certificate against
+  the trust anchors in `test-pki/`, and stops with an error that names `demo-pki.bin` when
+  the certificate is not issued by that CA.
 - `test-pki/`: the public files are re-issued by the new demo CA: the cosigner ID in
   `anchors.txt` is the CA ID `32473.100`, `cosigner-pub.der` is the new CA cosigner's key,
   and `mtc.der` is the certificate that CA issued last. `tests/testpki.rs` no longer expects

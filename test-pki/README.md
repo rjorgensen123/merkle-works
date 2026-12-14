@@ -34,4 +34,4 @@ The demo server, `test-httpserver/` in this repository, serves a certificate fro
 The CA's private key stays in `test-httpserver/ca/` and the leaf's in
 `test-httpserver/demo-pki.bin`, on the machine that issues; neither is committed.
 
-This code and its documentation were written by Mistral Vibe (AI) guided by Roger Jørgensen.
+This code and its documentation were written by Mistral Vibe and Claude, AIs, guided by Roger Jørgensen.

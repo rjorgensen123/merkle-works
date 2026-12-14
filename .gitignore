@@ -46,6 +46,8 @@ GEMINI.md
 test-httpserver/demo-pki.bin
 # its temporary file, left behind only if the process is killed while writing
 test-httpserver/.demo-pki.bin.*.tmp
+# temporary files of the public demo PKI, left behind only if issue is killed while writing
+test-pki/.*.tmp
 # the demo CA's state: its cosigner private key and its issuance log
 test-httpserver/ca/
 # a new demo CA while it is built, left behind only if issue stops while creating it

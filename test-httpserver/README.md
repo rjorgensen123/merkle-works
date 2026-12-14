@@ -59,11 +59,13 @@ All in this crate's directory unless named otherwise:
 
 - `server.conf`: the settings (see [Configuration](#configuration)); ignored by git.
 - `server.conf.example`: the example settings, kept in git.
-- `demo-pki.bin`: what the server needs, written by `issue`: the certificate, the leaf
-  private key and the public trust anchors; mode 0600 on unix, ignored by git. It does not
-  hold the CA's key. A file in the earlier format, which also held the cosigner private key,
-  is refused with an error that says to delete it and run `./demo-server.sh`, which issues a
-  new one.
+- `demo-pki.bin`: written by `issue` and read by the server: the certificate, the leaf
+  private key and the CA's public trust anchors; mode 0600 on unix, ignored by git. The
+  server presents the certificate with the leaf key, and verifies it against the trust
+  anchors in `test-pki/`; the anchors in this file are checked when it is read and used for
+  nothing else. The demo client does not read it. It does not hold the CA's key. A file in
+  the earlier format, which also held the cosigner private key, is refused with an error
+  that says to delete it and run `./demo-server.sh`, which issues a new one.
 - `ca/`: the CA's state, see above; ignored by git.
 - `../test-pki/`: the public half, kept in git.
 
@@ -175,4 +177,4 @@ HTTP/1.1 200 OK ...
 
 ## Note
 
-This code and its documentation were written by Mistral Vibe (AI) guided by Roger Jørgensen.
+This code and its documentation were written by Mistral Vibe and Claude, AIs, guided by Roger Jørgensen.

@@ -14,8 +14,12 @@ use rustls_pki_types::CertificateDer;
 
 use crate::derx;
 
-/// What the server and the demo client need: the MTC certificate, the leaf private key, and
-/// the trust anchors a client verifies against. The CA's private key is not part of it.
+/// A certificate issued by the demo CA, as the `issue` command writes it to [`PKI_FILE`] and
+/// the server reads it: the MTC certificate, the leaf private key, and the CA's trust anchors.
+/// The CA's private key is not part of it. The server presents the certificate with the leaf
+/// key, and verifies it against the trust anchors in `test-pki/`, not against these.
+/// [`write_public`] writes the public files from the anchors of a newly issued PKI; the
+/// anchors read from [`PKI_FILE`] are checked when the file is read and used for nothing else.
 pub struct DemoPki {
     pub mtc_cert: CertificateDer<'static>,
     pub leaf_key_pkcs8: Vec<u8>,
@@ -384,7 +388,7 @@ fn parse_pki(data: &[u8]) -> std::io::Result<DemoPki> {
             ));
         }
         let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-        if rest.len() < 4 + len {
+        if 4usize.checked_add(len).is_none_or(|end| rest.len() < end) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 "truncated pki file",
@@ -732,7 +736,33 @@ fn create_ca(dir: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&log_path);
         let _ = std::fs::remove_dir(&new_dir);
     }
-    result
+    result?;
+    sync_parent_dir(dir)
+}
+
+/// Flush the directory that holds `dir` to disk, so that a rename to `dir` is on disk before
+/// anything that rests on it is written.
+#[cfg(unix)]
+fn sync_parent_dir(dir: &str) -> Result<(), String> {
+    let parent = std::path::Path::new(dir)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    std::fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|e| {
+            format!(
+                "cannot flush the directory {} to disk after creating {dir}: {e}",
+                parent.display()
+            )
+        })
+}
+
+/// Outside unix a directory is not opened to be flushed; the rename stands as the platform
+/// leaves it.
+#[cfg(not(unix))]
+fn sync_parent_dir(_dir: &str) -> Result<(), String> {
+    Ok(())
 }
 
 /// Open the CA in the existing directory `dir`: open its log file, lock it exclusively, and
@@ -837,16 +867,50 @@ fn cosigner_key_from_spki(spki: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// Write the public half of this PKI (trust anchors + sample MTC) into a directory,
-/// e.g. the `test-pki/` directory of the merkle-works repository.
+/// e.g. the `test-pki/` directory of the merkle-works repository. Each file is replaced with
+/// [`write_public_file`], so a reader never sees an empty or partial file.
 pub fn write_public(pki: &DemoPki, dir: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(format!("{dir}/mtc.der"), pki.mtc_cert.as_ref())?;
-    std::fs::write(
-        format!("{dir}/{COSIGNER_PUBLIC_KEY_FILE}"),
-        cosigner_spki(&pki.anchors.cosigners[0].public_key),
+    write_public_file(&format!("{dir}/mtc.der"), pki.mtc_cert.as_ref())?;
+    write_public_file(
+        &format!("{dir}/{COSIGNER_PUBLIC_KEY_FILE}"),
+        &cosigner_spki(&pki.anchors.cosigners[0].public_key),
     )?;
-    std::fs::write(format!("{dir}/{ANCHORS_FILE}"), anchors_text(&pki.anchors))?;
+    write_public_file(
+        &format!("{dir}/{ANCHORS_FILE}"),
+        anchors_text(&pki.anchors).as_bytes(),
+    )?;
     Ok(())
+}
+
+/// Write `bytes` to a new file `.<file name>.<process id>.tmp` in the directory of `path`,
+/// created exclusively, and rename it over `path`, so a reader sees the old file or the whole
+/// new one, never an empty or partial file. The new file gets the platform's default
+/// permissions. If a step fails, the new file is removed and `path` is left as it was.
+fn write_public_file(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let target = std::path::Path::new(path);
+    let file_name = target.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{path} does not name a file"),
+        )
+    })?;
+    let mut new_name = std::ffi::OsString::from(".");
+    new_name.push(file_name);
+    new_name.push(format!(".{}.tmp", std::process::id()));
+    let new_path = target.with_file_name(new_name);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&new_path)?;
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| std::fs::rename(&new_path, target));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&new_path);
+    }
+    result
 }
 
 /// The content of `anchors.txt` for `anchors`.
@@ -968,6 +1032,33 @@ pub(crate) fn scratch_dir(name: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn public_file_is_replaced_whole_and_leaves_no_temporary_file() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch_dir("public-file");
+        let path_buf = dir.join(ANCHORS_FILE);
+        let path = path_buf.to_str().expect("scratch path is UTF-8");
+        std::fs::write(path, b"earlier placeholder content").unwrap();
+        let inode_before = std::fs::metadata(path).unwrap().ino();
+
+        write_public_file(path, b"new placeholder content").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"new placeholder content");
+        assert_ne!(
+            std::fs::metadata(path).unwrap().ino(),
+            inode_before,
+            "the file must be replaced, not written in place"
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file may be left"
+        );
+
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

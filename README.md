@@ -15,7 +15,8 @@ try MTC over a real TLS connection, on your own machines:
   cosignatures (ML-DSA-65) over `CosignedSubtree`, trust anchor IDs, and building and verifying
   standalone certificates;
 - **a demo server** ([`test-httpserver/`](test-httpserver/)): a small HTTPS server that presents
-  a Merkle Tree Certificate it issues itself, started with one script;
+  a Merkle Tree Certificate issued by the demo CA with the `issue` command, started with one
+  script that runs `issue` when needed;
 - **three test clients** that connect to it and verify the certificate: for Linux
   ([`linux-client/`](linux-client/)), Windows ([`windows-client/`](windows-client/)) and Android
   ([`android-test/`](android-test/));
@@ -94,14 +95,16 @@ cargo run --release --manifest-path windows-client/Cargo.toml -- https://192.0.2
 ```
 
 **Android** ([`android-test/`](android-test/README.md)): build and install the app as its README
-describes, enter `https://192.0.2.10:18443/` as the URL and, under "Avansert", `mtc.test` as the
+describes, enter `https://192.0.2.10:18443/` as the URL and, under "Advanced", `mtc.test` as the
 SNI / Host override, and fetch.
 
 Each client checks the Merkle Tree Certificate (the inclusion proof and the cosignatures), that
 the certificate is for the name you gave, and that it is within its validity time, and then
 fetches one page. The clients carry the demo trust anchors, built into them from `test-pki/`,
 and `./demo-server.sh` issues from the demo CA whose anchors those are, so clients built from
-the same checkout as the server, after the script's first run, verify the server.
+the same checkout as the server, after the script's first run, verify the server. The Android
+app is built from its own copy, `android-test/test-pki/`: when `test-pki/` has changed, copy
+its files there before building the app.
 
 ### Or build the binaries once and run them directly
 

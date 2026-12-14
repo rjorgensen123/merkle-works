@@ -260,8 +260,9 @@ async fn handle_connection(acceptor: TlsAcceptor, stream: TcpStream, addr: Socke
         .and_then(|l| l.split_whitespace().nth(1))
         .unwrap_or("/")
         .to_string();
-    // Public trust anchors for clients (Android/Windows/Linux) to fetch:
-    // GET /test-pki/anchors.txt, /test-pki/cosigner-pub.der, /test-pki/mtc.der
+    // The public files of test-pki/ are served: GET /test-pki/anchors.txt,
+    // /test-pki/cosigner-pub.der, /test-pki/mtc.der. The test clients in this repository do
+    // not fetch them; they are configured with the trust anchors.
     let (status, ctype, body): (&str, &str, Vec<u8>) =
         if let Some(name) = path.strip_prefix("/test-pki/") {
             match serve_test_pki(name) {
