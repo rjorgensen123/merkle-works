@@ -8,6 +8,28 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
 
 ## [Unreleased]
 
+## [0.2.3] — 2026-12-14
+
+### Changed
+
+- Restored the 3-stage MTC resolution order in `android-test` while preserving all
+  draft §7 verification, CN/validity checks, ML-DSA-65 handshake signature checks,
+  request deadlines, and English UI:
+  1. First attempts to fetch **only** `/test-pki/anchors.txt` and
+     `/test-pki/cosigner-pub.der` from the server over HTTPS (or uses cached anchors
+     for that server origin) and validates the server's MTC strictly against them if
+     present.
+  2. If those files are not published on the server, attempts to verify the server's
+     certificate as an MTC using the app's bundled/configured trust anchors.
+  3. In **Auto** mode, if MTC verification does not succeed (for example against
+     `https://www.cloudflare.com/`), automatically falls back to standard X.509
+     verification against Android's platform CA trust store.
+- Restored the MTC Trust Anchors card (showing cached origin, IDs, key SHA-256,
+  **Fetch test-pki / Refresh anchors**, and **Clear**) and the Advanced toggle for
+  server `/test-pki/` fetch.
+- Bumped Android `versionCode` to `5`, `versionName` to `0.2.3`, and `mtc-android-core`
+  to `0.2.3`.
+
 ## [0.2.2] — 2026-12-14
 
 ### Changed

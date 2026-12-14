@@ -7,19 +7,22 @@ A minimal Android test app for **Merkle Tree Certificates (MTC)** implementing
 It lets you test **Auto (MTC → X.509 fallback)**, **MTC only**, and **X.509 only**
 verification for any URL/file on an Android phone (`arm64-v8a`, Android 8.0+ / API 26+):
 
-- **Auto (MTC → X.509 fallback):** Inspects the server's leaf certificate first. If the
-  server presents an MTC (`id-alg-mtcProof`), it verifies the certificate with the pure-Rust
-  MTC engine (`rustls` + `rustls-rustcrypto` + `sha2` + `ml-dsa`) against the trust anchors
-  bundled with the app at build time: the files in `android-test/test-pki/`. Testing against
-  another CA means replacing those files and building the native library and the APK again.
-  If the server presents a standard X.509 certificate (for example
-  `https://www.cloudflare.com/`), it automatically falls back to Android's native
-  `HttpsURLConnection` and system CA trust store.
-- **MTC only (fail-closed):** Requires a valid MTC (`id-alg-mtcProof`, a serial number
-  from the configured log, the CA ID as issuer, RFC 9162 Merkle inclusion proof, ML-DSA-65
+- **Auto (server `/test-pki/` → MTC → X.509 fallback):**
+  1. Tries fetching **only** `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` from
+     the server over HTTPS (or reuses cached anchors for that origin) and strictly verifies
+     the server's MTC against them if published.
+  2. If those files are not published on the server, attempts to verify the server's
+     certificate as an MTC (`id-alg-mtcProof`) using the bundled `android-test/test-pki/`
+     trust anchors.
+  3. If MTC verification fails (for example against `https://www.cloudflare.com/`),
+     automatically falls back to Android's native `HttpsURLConnection` and system CA trust
+     store.
+- **MTC only (fail-closed):** Tries server `/test-pki/` anchors first if present, otherwise
+  bundled anchors, and requires a valid MTC (`id-alg-mtcProof`, a serial number from the
+  configured log, the CA ID as issuer, RFC 9162 Merkle inclusion proof, ML-DSA-65
   cosignature quorum including a valid cosignature from the CA cosigner, whose ID is the CA
   ID, a subject CN equal to the server name without regard to ASCII case, and the current
-  time between notBefore and notAfter, both inclusive) and rejects standard X.509 servers.
+  time between notBefore and notAfter, both inclusive); rejects standard X.509 servers.
 - **X.509 only:** Fetches the URL using Android's native `HttpsURLConnection` and platform
   CA trust store, showing X.509 certificate details or the exact platform rejection when a
   server presents an MTC.

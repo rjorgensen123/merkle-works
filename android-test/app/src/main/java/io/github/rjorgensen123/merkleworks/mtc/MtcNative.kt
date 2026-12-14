@@ -42,9 +42,8 @@ object MtcNative {
     }
 
     /**
-     * Calls the retired native anchor bootstrap, which always returns a result that is not
-     * `ok`: trust anchors are bundled with the app at build time and are not fetched from a
-     * server.
+     * Fetches ONLY `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` from the target
+     * server over HTTPS and validates them into a `BootstrappedAnchors` bundle.
      */
     fun bootstrap(
         url: String,
