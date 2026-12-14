@@ -70,7 +70,7 @@ impl TrustAnchorId {
     pub fn from_oid_dotted(text: &str) -> Result<Self, MtcError>;
     pub fn as_bytes(&self) -> &[u8];
     pub fn to_oid_dotted(&self) -> String;
-    pub fn to_name_der(&self) -> Vec<u8>; // the ID as a PKIX Name (draft-ietf-tls-trust-anchor-ids §4.1); not released yet
+    pub fn to_name_der(&self) -> Vec<u8>; // the ID as a PKIX Name (draft-ietf-tls-trust-anchor-ids §4.1); from version 0.2.0-rc1
 }
 ```
 
@@ -339,9 +339,9 @@ pub enum MtcError {
     InvalidAnchor,
     InvalidConfig, // from version 0.1.4-rc1
     SigningFailed, // from version 0.1.4-rc1
-    Revoked, // the serial number is in a revoked range (draft §7.5); not released yet
-    IssuerMismatch, // the issuer is not the configured CA ID as a distinguished name; not released yet
-    CaCosignatureMissing, // no valid signature by the CA cosigner (draft §7.3); not released yet
+    Revoked, // the serial number is in a revoked range (draft §7.5); from version 0.2.0-rc1
+    IssuerMismatch, // the issuer is not the configured CA ID as a distinguished name; from version 0.2.0-rc1
+    CaCosignatureMissing, // no valid signature by the CA cosigner (draft §7.3); from version 0.2.0-rc1
 }
 ```
 
@@ -349,13 +349,13 @@ pub enum MtcError {
 
 Applies from version 0.1.0-rc1.
 
-0.1.4-rc1 has no cargo features.
+0.2.0-rc1 has no cargo features.
 
 ## Logging
 
 Applies from version 0.1.0-rc1.
 
-0.1.4-rc1 emits no log events.
+0.2.0-rc1 emits no log events.
 
 | Event | When | Fields |
 |---|---|---|
@@ -439,7 +439,7 @@ pub struct TrustedCosigner {
 
 ### `RevokedRange`
 
-Applies from the next release; not released yet.
+Applies from version 0.2.0-rc1.
 
 A revoked range of serial numbers (draft §7.5), from `first` to `last`, both included.
 
@@ -453,7 +453,7 @@ pub struct RevokedRange {
 
 ### `TrustedSubtree`
 
-Applies from the next release; not released yet.
+Applies from version 0.2.0-rc1.
 
 A trusted subtree (draft §7.4): the subtree `[start, end)` of the CA's log `log_number`, and
 its hash.
@@ -472,7 +472,7 @@ pub struct TrustedSubtree {
 
 Applies from version 0.1.0.
 
-The relying party's configuration for one CA (draft §7.1). The next release has the
+The relying party's configuration for one CA (draft §7.1). Version 0.2.0-rc1 has the
 field `ca_id` in place of `log_id`. `for_ca` and `new` refuse with `InvalidConfig` a quorum of 0 or
 above the cosigner count, and a configuration without the CA cosigner, the cosigner whose ID
 is the CA ID (draft §5.4). `new` takes the CA ID from a log ID (the CA ID, `0`, and a log
@@ -484,19 +484,19 @@ range whose `first` is above its `last`, and a trusted subtree with log number 0
 `start` not below `end`, or that is not a valid subtree by `is_valid_subtree`.
 
 ```rust
-#[non_exhaustive] // not released yet
+#[non_exhaustive] // from version 0.2.0-rc1
 pub struct TrustAnchors {
-    pub ca_id: TrustAnchorId, // not released yet
+    pub ca_id: TrustAnchorId, // from version 0.2.0-rc1
     pub cosigners: Vec<TrustedCosigner>,
     pub quorum: usize,
-    pub revoked_ranges: Vec<RevokedRange>, // not released yet
-    pub trusted_subtrees: Vec<TrustedSubtree>, // not released yet
+    pub revoked_ranges: Vec<RevokedRange>, // from version 0.2.0-rc1
+    pub trusted_subtrees: Vec<TrustedSubtree>, // from version 0.2.0-rc1
 }
 impl TrustAnchors {
-    pub fn for_ca(ca_id: TrustAnchorId, cosigners: Vec<TrustedCosigner>, quorum: usize) -> Result<Self, MtcError>; // not released yet
-    pub fn new(log_id: TrustAnchorId, cosigners: Vec<TrustedCosigner>, quorum: usize) -> Result<Self, MtcError>; // the CA ID and the revoked ranges from the log ID; not released yet
-    pub fn with_revoked_ranges(self, ranges: Vec<RevokedRange>) -> Result<Self, MtcError>; // not released yet
-    pub fn with_trusted_subtrees(self, subtrees: Vec<TrustedSubtree>) -> Result<Self, MtcError>; // not released yet
+    pub fn for_ca(ca_id: TrustAnchorId, cosigners: Vec<TrustedCosigner>, quorum: usize) -> Result<Self, MtcError>; // from version 0.2.0-rc1
+    pub fn new(log_id: TrustAnchorId, cosigners: Vec<TrustedCosigner>, quorum: usize) -> Result<Self, MtcError>; // the CA ID and the revoked ranges from the log ID; from version 0.2.0-rc1
+    pub fn with_revoked_ranges(self, ranges: Vec<RevokedRange>) -> Result<Self, MtcError>; // from version 0.2.0-rc1
+    pub fn with_trusted_subtrees(self, subtrees: Vec<TrustedSubtree>) -> Result<Self, MtcError>; // from version 0.2.0-rc1
 }
 ```
 
@@ -509,18 +509,18 @@ subtree were valid, in the order of the proof, and is empty when a trusted subtr
 the certificate; `trusted_subtree` says whether one did.
 
 ```rust
-#[non_exhaustive] // not released yet
+#[non_exhaustive] // from version 0.2.0-rc1
 pub struct VerifiedMtc {
     pub subject_der: Vec<u8>,
     pub spki_der: Vec<u8>,
     pub serial: u64,
     pub log_number: u16,
     pub index: u64,
-    pub issuer_der: Vec<u8>, // not released yet
-    pub validity_der: Vec<u8>, // not released yet
-    pub extensions_der: Option<Vec<u8>>, // not released yet
-    pub verified_cosigners: Vec<TrustAnchorId>, // not released yet
-    pub trusted_subtree: bool, // not released yet
+    pub issuer_der: Vec<u8>, // from version 0.2.0-rc1
+    pub validity_der: Vec<u8>, // from version 0.2.0-rc1
+    pub extensions_der: Option<Vec<u8>>, // from version 0.2.0-rc1
+    pub verified_cosigners: Vec<TrustAnchorId>, // from version 0.2.0-rc1
+    pub trusted_subtree: bool, // from version 0.2.0-rc1
 }
 ```
 
@@ -544,7 +544,7 @@ pub fn verify_standalone_mtc(cert_der: &[u8], anchors: &TrustAnchors) -> Result<
 // cosignature by a configured cosigner (UntrustedCosigner), fewer valid ones than the quorum
 // (QuorumNotMet), no valid one by the CA cosigner (CaCosignatureMissing). Unrecognized
 // cosigner IDs are ignored; an invalid cosignature from a configured cosigner does not
-// count but does not abort either. Not released yet.
+// count but does not abort either. From version 0.2.0-rc1.
 // It replaces only the signature-verification part of X.509 path validation (draft §7.2).
 // Left to the caller: the validity time, the name (subject and subjectAltName), key usage,
 // extended key usage, basicConstraints, critical extensions, whether the subject public key

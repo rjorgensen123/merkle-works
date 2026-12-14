@@ -7,6 +7,8 @@ semantic versioning.
 
 ## [Unreleased]
 
+## [0.2.0-rc1] — 2026-12-14
+
 ### Added
 
 - `TrustAnchorId::to_name_der` returns the trust anchor ID as a PKIX distinguished name: the

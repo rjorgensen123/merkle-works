@@ -30,7 +30,7 @@ it in to handle MTC. The crate itself is not a TLS stack and not an HTTP server,
 
 ## Status
 
-**0.1.4-rc1 is the current release candidate, not a production release.** This is experimental code — the API and the wire format follow a draft that is still moving.
+**0.2.0-rc1 is the current release candidate, not a production release.** This is experimental code — the API and the wire format follow a draft that is still moving.
 
 The draft is pinned to revision -09 (see [`spec/`](spec/)); the crate follows one revision at a
 time. The demo server and the three clients are test tools for trying the crate out, not
@@ -150,7 +150,7 @@ public trust anchors next to it. [`DEVELOPMENT.md`](DEVELOPMENT.md) lists every 
 
 ```toml
 [dependencies]
-mtc-works = "0.1.4-rc1"   # the library is imported as `merkle_works`
+mtc-works = "0.2.0-rc1"   # the library is imported as `merkle_works`
 ```
 
 ```rust
