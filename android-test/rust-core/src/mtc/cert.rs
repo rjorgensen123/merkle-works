@@ -284,14 +284,15 @@ pub fn verify_standalone_mtc(
     if inspected.log_number == 0 {
         return Err(MtcError::InvalidCertificate);
     }
-    let log_number_from_id: u64 = anchors
-        .log_id
-        .to_oid_dotted()
+    // The log ID's last arc is the log number. The arc can have any width; one above 65535
+    // is no log number and does not match.
+    let log_id_dotted = anchors.log_id.to_oid_dotted();
+    let last_arc = log_id_dotted
         .rsplit('.')
         .next()
-        .and_then(|s| s.parse().ok())
+        .filter(|arc| !arc.is_empty() && arc.bytes().all(|b| b.is_ascii_digit()))
         .ok_or(MtcError::InvalidAnchor)?;
-    if u64::from(inspected.log_number) != log_number_from_id {
+    if last_arc.parse::<u16>().ok() != Some(inspected.log_number) {
         return Err(MtcError::InvalidCertificate);
     }
     // The subtree must be a valid subtree: start a multiple of BIT_CEIL(end - start). The
@@ -810,5 +811,23 @@ mod tests {
         ));
         let (cert, anchors) = signed_fixture(1, 2, 2, 4);
         assert!(verify_standalone_mtc(cert.as_ref(), &anchors).is_ok());
+    }
+
+    #[test]
+    fn log_id_last_arc_wider_than_64_bits_does_not_match_log_number() {
+        // The fixture is issued from log 1; this log ID's last arc is 2^64 + 1, which a
+        // 64-bit accumulator would read as 1.
+        let (cert, anchors) = signed_fixture(1, 0, 0, 1);
+        let log_id = TrustAnchorId::from_binary(&[
+            0x81, 0xfd, 0x59, 0x64, 0x00, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+            0x01,
+        ])
+        .unwrap();
+        assert_eq!(log_id.to_oid_dotted(), "32473.100.0.18446744073709551617");
+        let anchors = TrustAnchors { log_id, ..anchors };
+        assert!(matches!(
+            verify_standalone_mtc(cert.as_ref(), &anchors),
+            Err(MtcError::InvalidCertificate)
+        ));
     }
 }

@@ -50,6 +50,15 @@ semantic version independently of the root library crate.
   below its size, and fails with "cosigner quorum not met" before it reads the
   certificate when the quorum is 0 or above the number of cosigners, also for trust
   anchors not built by `TrustAnchors::new`.
+- `TrustAnchorId::to_oid_dotted` in `src/mtc/` gives the exact decimal value of every arc,
+  whatever its width, and `TrustAnchorId::from_oid_dotted` accepts an arc of any width as
+  long as the binary form stays within 32 bytes, as in the root library crate.
+  Verification compares the log ID's last arc with the log number at its full width: an
+  arc outside 1 to 65535 does not match, and verification fails as for any other mismatch.
+  Before, only the low 64 bits of an arc were kept: two different IDs could give the same
+  dotted text, and with it the same name in the bytes a cosignature is made over; a log ID
+  whose last arc is 2^64 + 1 matched log number 1; and a dotted ID with an arc of 2^64 or
+  above was refused.
 
 ### Fixed
 

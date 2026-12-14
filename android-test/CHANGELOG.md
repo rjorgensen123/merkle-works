@@ -55,6 +55,15 @@ Co-Authored-By: Antigravity (agy) <antigravity@google.com>
   accepted, a chunked body without its terminating chunk was shown with its raw chunk
   framing, and a cut-off `anchors.txt` could parse into different, well-formed trust
   anchors.
+- `TrustAnchorId::to_oid_dotted` in `rust-core/src/mtc/` gives the exact decimal value of
+  every arc, whatever its width, and `TrustAnchorId::from_oid_dotted` accepts an arc of any
+  width as long as the binary form stays within 32 bytes, as in the root library crate.
+  Verification compares the log ID's last arc with the log number at its full width: an
+  arc outside 1 to 65535 does not match, and verification fails as for any other mismatch.
+  Before, only the low 64 bits of an arc were kept: two different IDs could give the same
+  dotted text, and with it the same name in the bytes a cosignature is made over; a log ID
+  whose last arc is 2^64 + 1 matched log number 1; and a dotted ID with an arc of 2^64 or
+  above was refused.
 
 ### Fixed
 

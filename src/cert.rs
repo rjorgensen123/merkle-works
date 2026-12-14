@@ -317,15 +317,15 @@ pub fn verify_standalone_mtc(
         return Err(MtcError::InvalidCertificate); // draft §7.2 step 5: abort
     }
     let index = serial & crate::proof::MAX_SUBTREE_INDEX;
-    // The log ID's last arc is the log number (log ID = caID . 0 . log_number, §5.2).
-    let log_number_from_id: u64 = anchors
-        .log_id
-        .to_oid_dotted()
+    // The log ID's last arc is the log number (log ID = caID . 0 . log_number, §5.2). The
+    // arc can have any width; one above 65535 is no log number and does not match.
+    let log_id_dotted = anchors.log_id.to_oid_dotted();
+    let last_arc = log_id_dotted
         .rsplit('.')
         .next()
-        .and_then(|s| s.parse().ok())
+        .filter(|arc| !arc.is_empty() && arc.bytes().all(|b| b.is_ascii_digit()))
         .ok_or(MtcError::InvalidAnchor)?;
-    if u64::from(log_number) != log_number_from_id {
+    if last_arc.parse::<u16>().ok() != Some(log_number) {
         return Err(MtcError::InvalidCertificate);
     }
     let proof = &parsed.proof;
@@ -1113,5 +1113,23 @@ mod tests {
             let cert = rebuild_cert(&parsed, version, &alg, &[], &alg);
             assert!(matches!(parse_mtc(&cert), Err(MtcError::Malformed)));
         }
+    }
+
+    #[test]
+    fn log_id_last_arc_wider_than_64_bits_does_not_match_log_number() {
+        // The fixture is issued from log 1; this log ID's last arc is 2^64 + 1, which a
+        // 64-bit accumulator would read as 1.
+        let f = fixture();
+        let log_id = TrustAnchorId::from_binary(&[
+            0x81, 0xfd, 0x59, 0x64, 0x00, 0x82, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+            0x01,
+        ])
+        .unwrap();
+        assert_eq!(log_id.to_oid_dotted(), "32473.100.0.18446744073709551617");
+        let anchors = TrustAnchors::new(log_id, f.anchors.cosigners.clone(), 1).unwrap();
+        assert!(matches!(
+            verify_standalone_mtc(f.cert.as_ref(), &anchors),
+            Err(MtcError::InvalidCertificate)
+        ));
     }
 }

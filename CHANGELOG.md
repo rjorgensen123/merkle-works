@@ -81,6 +81,17 @@ semantic versioning.
   rejects any other field as one it cannot parse. Before, a time field holding a
   multi-byte character made it panic on a slice inside a character, and bytes after the
   `Z` were ignored.
+- `TrustAnchorId::to_oid_dotted` gives the exact decimal value of every arc, whatever its
+  width, and `TrustAnchorId::from_oid_dotted` accepts an arc of any width as long as the
+  binary form stays within `MAX_TRUST_ANCHOR_ID_BYTES`. `verify_standalone_mtc` compares the
+  log ID's last arc with the log number at its full width: an arc outside 1 to 65535 does
+  not match, and the result is `MtcError::InvalidCertificate`, as for any other mismatch.
+  The crate sets no upper bound on an arc, so none is cut. Before, `to_oid_dotted` kept only
+  the low 64 bits of an arc, while `from_binary` accepts arcs up to 224 bits wide: two
+  different IDs such as `83 81 81 81 81 81 81 81 81 01` and `81 81 81 81 81 81 81 81 81 01`
+  gave the same dotted text, and with it the same name in the bytes a cosignature is made
+  over; a log ID whose last arc is 2^64 + 1 matched log number 1; and `from_oid_dotted`
+  refused an arc of 2^64 or above.
 
 ### Notes
 
