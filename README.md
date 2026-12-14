@@ -21,11 +21,11 @@ try MTC over a real TLS connection, on your own machines:
   ([`android-test/`](android-test/));
 - **a public demo PKI** ([`test-pki/`](test-pki/)): the trust anchors and a sample certificate.
 
-The crate implements no cryptographic primitive of its own: hashing, ML-DSA signatures,
-randomness and encodings come from `krypto`, and merkle-works is best seen as a sibling of it.
-`nettls` is the yardstick the crate is shaped against: it is built so that a TLS stack such as
-`nettls` can take it in to handle MTC. The crate itself is not a TLS stack and not an HTTP
-server, and it has no `unsafe` code (`#![forbid(unsafe_code)]`).
+merkle-works is a project of its own. The crate implements no cryptographic primitive itself:
+hashing, ML-DSA signatures, randomness and encodings come from `krypto`. `nettls` is the
+yardstick the crate is shaped against: it is built so that a TLS stack such as `nettls` can take
+it in to handle MTC. The crate itself is not a TLS stack and not an HTTP server, and it has no
+`unsafe` code (`#![forbid(unsafe_code)]`).
 
 ## Status
 
@@ -100,6 +100,33 @@ the certificate is for the name you gave, and that it is within its validity tim
 fetches one page. The clients get the server's public trust anchors from the server itself,
 under `/test-pki/`. That is a convenience of the demo, so a test needs no set-up on the client;
 it is not how a relying party gets its trust anchors.
+
+### Or build the binaries once and run them directly
+
+Nothing above needs `cargo run` every time. Each program builds to an ordinary binary on its
+platform:
+
+```sh
+cargo build --release --manifest-path test-httpserver/Cargo.toml   # test-httpserver/target/release/test-httpserver
+cargo build --release --manifest-path linux-client/Cargo.toml      # linux-client/target/release/mtc-linux-client
+cargo build --release --manifest-path windows-client/Cargo.toml    # windows-client\target\release\mtc-client.exe
+```
+
+and is then run like any other program, with the same arguments as above:
+
+```sh
+linux-client/target/release/mtc-linux-client demo 192.0.2.10:18443 --sni mtc.test
+```
+
+```powershell
+windows-client\target\release\mtc-client.exe https://192.0.2.10:18443 --sni mtc.test
+```
+
+The two client binaries carry the demo trust anchors inside them and can be copied to another
+machine of the same platform. The server binary reads `server.conf`, `demo-pki.bin` and
+`test-pki/` from the checkout it was built in, so it is run from there:
+`test-httpserver/target/release/test-httpserver server`. On Android the installed app is the
+binary.
 
 ### 3. Run the crate's own tests
 
