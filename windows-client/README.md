@@ -50,30 +50,32 @@ certificate `signatureAlgorithm`:
     (`webpki-roots`) plus any extra PEM roots supplied with `--ca-bundle`. (Rejected when
     `--mtc-only` is set.)
 
-## Trust anchors
+## Verification modes
 
-The MTC trust anchors are configuration (draft-ietf-plants-merkle-tree-certs-09 §7.1): the
-client does not fetch them from the server it verifies. A connection uses, in this order:
+By default, a network connection runs three verification modes in order:
 
-1. `--log-id` together with `--cosigner`, without `--anchors-dir`;
-2. `--anchors-dir <dir>`: a copy of the server's `test-pki/` directory;
-3. otherwise the anchors built into the binary: `anchors.txt` and `cosigner-pub.der` from
-   the `test-pki/` of the checkout the client was built in. The demo server's first `issue`
-   in a checkout creates the demo CA and writes its anchors there, and every later
-   certificate comes from the same CA, so a client built from the same checkout as the
-   server, after that first `issue`, verifies that server, also when the binary is copied
-   to another machine.
+1. **Mode 1 — Server `/test-pki/` bootstrap:** Tries fetching strictly
+   `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` from the target server over
+   HTTPS (hardcoded allowlist; no other `/test-pki/` paths, redirects, non-200 responses,
+   or bodies over 16 KiB are accepted). If both files are present and valid, builds
+   `TrustAnchors` from them and verifies the server's standalone MTC on a fresh TLS
+   connection.
+2. **Mode 2 — Configured/built-in MTC:** If `/test-pki/` is not present on the server (or
+   `--no-bootstrap`, `--anchors-dir`, or `--log-id` + `--cosigner` is given), connects
+   directly and — when the server presents an `id-alg-mtcProof` certificate — verifies it
+   against `--log-id` + `--cosigner`, `--anchors-dir <dir>`, or the built-in `test-pki/`
+   anchors compiled into the binary.
+3. **Mode 3 — Standard X.509 WebPKI:** When the server presents a standard X.509
+   certificate (not `id-alg-mtcProof`) and `--mtc-only` is not set, verifies the full
+   certificate chain, validity period, hostname/SNI match, and TLS handshake signature
+   via `WebPkiServerVerifier` using Mozilla root CAs (`webpki-roots`) plus any extra PEM
+   roots supplied with `--ca-bundle`.
 
 `--log-id`, `--cosigner` and `--quorum` replace the matching field of the anchors from
-`--anchors-dir` or the built-in ones. The CA ID is the log ID without its last two arcs
-(`0` and the log number), and the CA cosigner, whose ID is the CA ID, must be among the
-cosigners: anchors without it, as after `--cosigner` with another ID alone or `--log-id`
-of another CA, are a configuration error, and the client exits with an error that says
-so. A binary built without `test-pki/` has no built-in
-anchors: given no anchor option, it verifies an X.509 host as usual and refuses a Merkle Tree
-Certificate. `--verify-cert` looks for a `test-pki/` directory near the working directory and
-the binary before it uses the built-in anchors.
-`--bootstrap-test-pki` is retired: given, the client exits with an error that says so.
+Mode 1, `--anchors-dir`, or the built-in ones. The CA ID is the log ID without its last
+two arcs (`0` and the log number), and the CA cosigner (whose ID equals the CA ID) must
+be among the cosigners. `--verify-cert` looks for a `test-pki/` directory near the
+working directory and the binary before using the built-in anchors.
 
 ## Building on Windows
 
@@ -135,7 +137,8 @@ Export a server's leaf certificate or verify an offline DER/PEM MTC file:
 | `--log-id <oid\|hex>` | Override MTC issuance log trust anchor ID |
 | `--cosigner <oid\|hex>=<key>` | Override trusted ML-DSA-65 cosigner(s) (repeatable; raw 1952B, hex, or PEM/DER SPKI) |
 | `--quorum <n>` | Override required trusted cosignature count |
-| `--bootstrap-test-pki` | Retired: exits with an error that says trust anchors are configured, not fetched from a server |
+| `--no-bootstrap` | Skip Mode 1 (`/test-pki/` fetch) and go directly to Mode 2/3 |
+| `--bootstrap-test-pki` | Explicitly enable Mode 1 (`/test-pki/` fetch; active by default) |
 | `--mtc-only` | Reject standard X.509 certificates (require `id-alg-mtcProof`) |
 | `--inspect` | Inspect MTC or standard X.509 without enforcing trust anchors. On a connection it is ignored when `--anchors-dir`, or `--log-id` with `--cosigner`, is given; otherwise it applies and a lone `--log-id`, `--cosigner` or `--quorum` is ignored. With `--verify-cert` it is ignored when any of `--anchors-dir`, `--log-id`, `--cosigner` or `--quorum` is given |
 | `--full-body` | Print the full HTTP response body without preview truncation |
