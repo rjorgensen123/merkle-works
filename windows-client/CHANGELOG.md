@@ -6,7 +6,30 @@ semantic version independently of the root library crate.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-14
+
+### Added
+
+- Three-mode network verification order:
+  1. **Mode 1 — Server `/test-pki/` bootstrap (first by default):** fetches strictly
+     `/test-pki/anchors.txt` and `/test-pki/cosigner-pub.der` over HTTPS (hardcoded
+     allowlist, HTTP 200 only, 16 KiB cap, strict SPKI 1952-byte ML-DSA-65 check). When
+     both files are present and valid, verifies the server's MTC against those anchors on
+     a fresh TLS connection.
+  2. **Mode 2 — Configured/built-in MTC:** when `/test-pki/` is not served (or
+     `--no-bootstrap`, `--anchors-dir`, or `--log-id`+`--cosigner` is given), verifies an
+     `id-alg-mtcProof` certificate against configured or built-in MTC trust anchors.
+  3. **Mode 3 — Standard X.509 WebPKI:** when the server presents a standard X.509
+     certificate (and `--mtc-only` is not set), verifies it against Mozilla WebPKI roots
+     (`webpki-roots`) plus any `--ca-bundle` PEM roots.
+- `--no-bootstrap` CLI option to skip Mode 1 and go directly to Mode 2/3, and restored
+  `--bootstrap-test-pki` as an explicit opt-in alias for Mode 1.
+
 ### Changed
+
+- Includes all prior hardening from `main` (draft §7 CA cosigner, revoked ranges, trusted
+  subtrees, MTC server-name and validity checks, full-request `--timeout` deadline,
+  complete HTTP response validation, and remote-text escaping).
 
 - The client no longer fetches trust anchors from the server it verifies. A connection uses
   `--log-id` together with `--cosigner`, then `--anchors-dir`, otherwise the anchors built
