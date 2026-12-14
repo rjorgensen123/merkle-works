@@ -16,7 +16,9 @@ Sets up and starts the test-httpserver demo HTTPS server:
     name, if any, and issues a new certificate;
   - when a host name is given that differs from the one in server.conf, changes the
     hostname line and issues a new certificate;
-  - issues a new certificate when test-httpserver/demo-pki.bin does not exist;
+  - issues a new certificate when test-httpserver/demo-pki.bin does not exist, or when
+    the certificate in it is for another host name or is not issued by the CA whose
+    trust anchors are in test-pki/;
   - starts the server.
 Every certificate is issued by the same demo CA, kept in test-httpserver/ca/; the
 first issue creates the CA. The script never deletes the CA.
@@ -192,6 +194,21 @@ elif [ -n "$given_hostname" ] && [ "$given_hostname" != "$(config_value hostname
 fi
 if [ ! -e "$pki_file" ]; then
     issue=yes
+fi
+# An existing demo-pki.bin is checked as the server checks it at start. Exit code 3: it is for
+# another host name, or not issued by the CA whose trust anchors are in test-pki/, and a new
+# certificate from the demo CA fixes that. Any other failure stops here.
+if [ "$issue" = no ]; then
+    check_status=0
+    run_command check || check_status=$?
+    case $check_status in
+        0) ;;
+        3)
+            echo "issuing a new certificate from the demo CA in test-httpserver/ca/"
+            issue=yes
+            ;;
+        *) exit 1 ;;
+    esac
 fi
 if [ "$issue" = yes ] && ! run_command issue; then
     exit 1

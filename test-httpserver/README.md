@@ -83,8 +83,10 @@ When `test-httpserver/server.conf` does not exist, it copies
 `test-httpserver/server.conf.example` to it, sets the `hostname` line to the name given, if
 any, and issues a new certificate. When a name is given that differs from the one in
 `server.conf`, it changes only the value of the first `hostname` line and issues a new
-certificate. It also issues a new certificate when `demo-pki.bin` does not exist, and then
-starts the server; run again without a name, it only starts the server. Every certificate is
+certificate. It also issues a new certificate when `demo-pki.bin` does not exist, or when the
+certificate in it is for another host name or is not issued by the CA whose trust anchors are
+in `test-pki/` (the `check` command tells), and then starts the server; run again without a
+name, it only starts the server. Every certificate is
 issued by the same demo CA; the first issue creates it. The script never deletes the CA. If
 issuing fails or is interrupted, the script puts `server.conf` back as it was before the
 run. Before the server starts, it prints the settings and, for an IPv4 address, a command

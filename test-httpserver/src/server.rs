@@ -153,6 +153,38 @@ fn load_pki(
     }
 }
 
+/// Check the certificate in the PKI file `path` as the server does at start, for the `check`
+/// command. `Ok(None)`: it is for the configured host name and verifies against the public
+/// trust anchors in `anchors_dir`. `Ok(Some(reason))`: it loads, but is for another host name
+/// or is not issued by the CA whose trust anchors are in `anchors_dir`; a new certificate from
+/// the demo CA fixes that. Any other failure, a file that cannot be read included, is an
+/// error.
+pub fn check_pki(
+    path: &str,
+    config: &mtc::ServerConfig,
+    anchors_dir: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let pki = mtc::load(path).map_err(|e| format!("cannot load the demo PKI from {path}: {e}"))?;
+    let cert = pki.mtc_cert.as_ref();
+    let (cn, _, _) = derx::cert_cn_and_validity(cert)
+        .ok_or_else(|| format!("cannot read the subject CN of the certificate in {path}"))?;
+    if !cn.eq_ignore_ascii_case(&config.hostname) {
+        return Ok(Some(format!(
+            "it is issued for '{}', and the host name in {} is '{}'",
+            cn.escape_debug(),
+            mtc::CONFIG_FILE,
+            config.hostname.escape_debug()
+        )));
+    }
+    let anchors = mtc::load_public_anchors(anchors_dir)?;
+    if let Err(e) = merkle_works::verify_standalone_mtc(cert, &anchors) {
+        return Ok(Some(format!(
+            "it is not issued by the demo CA whose trust anchors are in {anchors_dir} ({e})"
+        )));
+    }
+    Ok(None)
+}
+
 /// Check that the subject CN of `cert_der`, the certificate in the PKI file `pki_path`, equals
 /// the configured `hostname`, ASCII case-insensitive. The error gives both names and how to
 /// issue a new certificate.
@@ -377,7 +409,7 @@ mod tests {
 
     use super::{
         LOG_CUT_MARKER, MAX_LOGGED_PEER_TEXT, PublishedFiles, check_certificate_issuer,
-        check_certificate_name, escape_for_log, load_pki, serve, tls_acceptor,
+        check_certificate_name, check_pki, escape_for_log, load_pki, serve, tls_acceptor,
     };
     use crate::mtc;
     use std::sync::Arc;
@@ -614,6 +646,51 @@ mod tests {
         assert!(err.contains("'mtc.test'"), "{err}");
         assert!(err.contains("'example.test'"), "{err}");
         assert!(err.contains("./demo-server.sh"), "{err}");
+    }
+
+    #[test]
+    fn check_tells_a_fitting_certificate_from_one_a_new_certificate_fixes() {
+        let dir = mtc::scratch_dir("check-pki");
+        let anchors_dir = dir.join("test-pki");
+        let anchors_dir = anchors_dir.to_str().unwrap();
+        let path_buf = dir.join(mtc::PKI_FILE);
+        let path = path_buf.to_str().unwrap();
+        let mut ca = mtc::DemoCa::create().expect("create a CA");
+        let issued = ca.issue("mtc.test", 24).expect("issue a certificate");
+        mtc::save(&issued.pki, path).unwrap();
+        mtc::write_public(&issued.pki, anchors_dir).unwrap();
+
+        // The certificate and the public trust anchors come from the same CA.
+        assert!(
+            check_pki(path, &test_config(), anchors_dir)
+                .unwrap()
+                .is_none()
+        );
+
+        // Another host name in the configuration.
+        let mut other_name = test_config();
+        other_name.hostname = "other.test".to_string();
+        let reason = check_pki(path, &other_name, anchors_dir)
+            .unwrap()
+            .expect("a certificate for another name does not fit");
+        assert!(
+            reason.contains("'mtc.test'") && reason.contains("'other.test'"),
+            "{reason}"
+        );
+
+        // The public trust anchors are another CA's.
+        let mut other_ca = mtc::DemoCa::create().expect("create a CA");
+        let other = other_ca.issue("mtc.test", 24).expect("issue a certificate");
+        mtc::write_public(&other.pki, anchors_dir).unwrap();
+        let reason = check_pki(path, &test_config(), anchors_dir)
+            .unwrap()
+            .expect("a certificate from another CA does not fit");
+        assert!(reason.contains("is not issued by the demo CA"), "{reason}");
+
+        // A file that cannot be read is an error, not a reason to issue.
+        std::fs::write(path, b"not a demo PKI").unwrap();
+        assert!(check_pki(path, &test_config(), anchors_dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
