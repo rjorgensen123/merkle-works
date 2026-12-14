@@ -7,13 +7,6 @@ semantic versioning.
 
 ## [Unreleased]
 
-### Changed
-
-- `demo-server.sh` also issues a new certificate when the one in `demo-pki.bin` is for
-  another host name or is not issued by the CA whose trust anchors are in `test-pki/`. The
-  new `check` command of `test-httpserver` tells it. Before, the server stopped with an
-  error in that case.
-
 ## [0.2.1-rc2] — 2026-12-14
 
 ### Notes
@@ -28,6 +21,10 @@ semantic versioning.
   then the client's own trust anchors, then X.509. `linux-client` is run with the host
   alone, with no mode word, and then follows that order. Their own changelogs have the
   details (`windows-client` 0.5.0, `android-test` 0.2.3).
+- `demo-server.sh` also issues a new certificate when the one in `demo-pki.bin` is for
+  another host name or is not issued by the CA whose trust anchors are in `test-pki/`. The
+  new `check` command of `test-httpserver` tells it. Before, the server stopped with an
+  error in that case.
 
 ## [0.2.1-rc1] — 2026-12-14
 
